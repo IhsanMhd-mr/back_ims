@@ -32,7 +32,7 @@ export const InventoryTransactionHistory = sequelize.define(
       allowNull: false,
       defaultValue: 'DRAFT',
       validate: {
-        isIn: [['DRAFT', 'APPROVED', 'REJECTED']],
+        isIn: [['DRAFT', 'APPROVED', 'REJECTED', 'EDIT_REQUESTED', 'DELETE_REQUESTED']],
       },
       comment: 'DRAFT: awaiting approval, APPROVED: stock records created, REJECTED: discarded',
     },
@@ -102,6 +102,43 @@ export const InventoryTransactionHistory = sequelize.define(
       type: DataTypes.TEXT,
       allowNull: true,
       comment: 'Remarks when approving or rejecting',
+    },
+    // Audit fields for edits and deletes
+    updated_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      comment: 'User id who last updated the transaction',
+    },
+    // Human-readable name of the last editor (user-side)
+    last_edited_by_name: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment: 'Name of the user who last edited (requested edit) the transaction',
+    },
+    deleted_by: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
+      comment: 'User id who deleted the transaction (soft delete)',
+    },
+    // Change history records actions like EDIT, DELETE with metadata
+    change_history: {
+      type: DataTypes.JSON,
+      allowNull: true,
+      defaultValue: [],
+      comment: 'Array of { action, user_id, timestamp, details } representing edits/deletes',
+    },
+    // Pending action awaiting approval (e.g., { action: 'EDIT'|'DELETE', user_id, timestamp, payload })
+    pending_action: {
+      type: DataTypes.JSON,
+      allowNull: true,
+      defaultValue: null,
+      comment: 'Pending action that requires approval before applying',
+    },
+    // Cached human-readable name for the user who submitted pending action
+    pending_action_user_name: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      comment: 'Name of user who submitted the pending action',
     },
   },
   {

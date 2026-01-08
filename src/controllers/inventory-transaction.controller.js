@@ -382,8 +382,8 @@ const InventoryTransactionController = {
   getApprovalHistory: async (req, res) => {
     try {
       const { id } = req.params;
-
-      const transaction = await InventoryTransactionRepo.getById(id);
+      // include paranoid:false so deleted (soft-deleted) records are visible in history
+      const transaction = await InventoryTransactionRepo.getById(id, { paranoid: false });
       if (!transaction) {
         return res.status(404).json({
           success: false,
@@ -422,6 +422,7 @@ const InventoryTransactionController = {
         });
       }
 
+
       // Add rejection record
       if (transaction.rejected_by && transaction.status === 'REJECTED') {
         approvalHistory.push({
@@ -430,6 +431,30 @@ const InventoryTransactionController = {
           action_date: transaction.updatedAt,
           remarks: transaction.approval_remarks || 'Transaction rejected',
           status: 'REJECTED',
+        });
+      }
+
+      // Include any recorded change_history entries (EDIT / DELETE etc.)
+      if (Array.isArray(transaction.change_history) && transaction.change_history.length > 0) {
+        for (const ch of transaction.change_history) {
+          approvalHistory.push({
+            action: ch.action || 'CHANGE',
+            user_id: ch.user_id || null,
+            action_date: ch.timestamp || ch.action_date || null,
+            remarks: ch.details?.note || null,
+            status: transaction.status,
+          });
+        }
+      }
+
+      // If soft-deleted, add a deleted record
+      if (transaction.deleted_by || transaction.deletedAt) {
+        approvalHistory.push({
+          action: 'DELETED',
+          user_id: transaction.deleted_by || null,
+          action_date: transaction.deletedAt || null,
+          remarks: 'Record soft-deleted',
+          status: 'DELETED',
         });
       }
 
@@ -455,8 +480,8 @@ const InventoryTransactionController = {
   viewApprovalHistory: async (req, res) => {
     try {
       const { id } = req.params;
-
-      const transaction = await InventoryTransactionRepo.getById(id);
+      // include soft-deleted records as well
+      const transaction = await InventoryTransactionRepo.getById(id, { paranoid: false });
       if (!transaction) {
         return res.status(404).json({
           success: false,
@@ -498,6 +523,7 @@ const InventoryTransactionController = {
         });
       }
 
+
       // Rejection detail
       if (transaction.rejected_by && transaction.status === 'REJECTED') {
         approvalDetails.push({
@@ -506,6 +532,31 @@ const InventoryTransactionController = {
           timestamp: transaction.updatedAt,
           status: 'REJECTED',
           remarks: transaction.approval_remarks,
+        });
+      }
+
+      // Include edits/deletes from change_history
+      if (Array.isArray(transaction.change_history) && transaction.change_history.length > 0) {
+        for (const ch of transaction.change_history) {
+          approvalDetails.push({
+            action: ch.action || 'CHANGE',
+            user_id: ch.user_id || null,
+            timestamp: ch.timestamp || null,
+            status: transaction.status,
+            remarks: ch.details?.note || null,
+            details: ch.details || null,
+          });
+        }
+      }
+
+      // Deleted detail
+      if (transaction.deleted_by || transaction.deletedAt) {
+        approvalDetails.push({
+          action: 'DELETED',
+          user_id: transaction.deleted_by || null,
+          timestamp: transaction.deletedAt || null,
+          status: 'DELETED',
+          remarks: 'Transaction was soft-deleted',
         });
       }
 
@@ -649,6 +700,125 @@ const InventoryTransactionController = {
         success: false,
         message: error.message || 'Failed to fetch adjustment transactions',
       });
+    }
+  },
+
+  // Update transaction (record edit in change_history)
+  updateTransaction: async (req, res) => {
+    const t = await sequelize.transaction();
+    try {
+      const { id } = req.params;
+      const editor = req.body.editor_id || req.body.updated_by || null;
+      const updateData = req.body.data || req.body;
+
+      // Basic validation: ensure transaction exists
+      const transaction = await InventoryTransactionRepo.getById(id, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!transaction) {
+        await t.rollback();
+        return res.status(404).json({ success: false, message: 'Transaction not found' });
+      }
+
+      // Prevent updating status through this endpoint
+      if (updateData.status) delete updateData.status;
+
+      // Set as pending action awaiting approval
+      const pending = {
+        action: 'EDIT',
+        user_id: editor,
+        timestamp: new Date(),
+        payload: updateData,
+      };
+
+      // also set status to indicate user-side request and store editor info
+      const editorName = req.body.editor_name || req.body.editorName || null;
+      await InventoryTransactionRepo.setPendingAction(id, pending);
+      await InventoryTransactionHistory.update({ status: 'EDIT_REQUESTED', updated_by: editor, last_edited_by_name: editorName, pending_action_user_name: editorName }, { where: { id } });
+
+      await t.commit();
+      return res.status(200).json({ success: true, message: 'Edit submitted for approval' });
+    } catch (error) {
+      await t.rollback();
+      console.error('[InventoryTransactionController] UpdateTransaction error:', error);
+      return res.status(500).json({ success: false, message: error.message || 'Failed to update transaction' });
+    }
+  },
+
+  // Soft-delete transaction (record delete in change_history)
+  deleteTransaction: async (req, res) => {
+    const t = await sequelize.transaction();
+    try {
+      const { id } = req.params;
+      const deleter = req.body.deleter_id || req.body.deleted_by || null;
+
+      const existing = await InventoryTransactionRepo.getById(id, { transaction: t, lock: t.LOCK.UPDATE, paranoid: false });
+      if (!existing) {
+        await t.rollback();
+        return res.status(404).json({ success: false, message: 'Transaction not found' });
+      }
+
+      // Mark delete as pending action awaiting approval
+      const pending = {
+        action: 'DELETE',
+        user_id: deleter,
+        timestamp: new Date(),
+        payload: { note: 'User requested deletion' },
+      };
+
+      const deleterName = req.body.deleter_name || req.body.deleterName || null;
+      await InventoryTransactionRepo.setPendingAction(id, pending);
+      await InventoryTransactionHistory.update({ status: 'DELETE_REQUESTED', pending_action_user_name: deleterName }, { where: { id } });
+
+      await t.commit();
+      return res.status(200).json({ success: true, message: 'Delete submitted for approval' });
+    } catch (error) {
+      await t.rollback();
+      console.error('[InventoryTransactionController] DeleteTransaction error:', error);
+      return res.status(500).json({ success: false, message: error.message || 'Failed to delete transaction' });
+    }
+  },
+  
+  // Approve pending action (EDIT or DELETE)
+  pendingApprove: async (req, res) => {
+    const t = await sequelize.transaction();
+    try {
+      const { id } = req.params;
+      const approver = req.body.approver_id || null;
+
+      const applied = await InventoryTransactionRepo.applyPendingAction(id, approver);
+      if (!applied) {
+        await t.rollback();
+        return res.status(404).json({ success: false, message: 'No pending action found' });
+      }
+
+      await t.commit();
+      return res.status(200).json({ success: true, message: 'Pending action approved', data: applied });
+    } catch (error) {
+      await t.rollback();
+      console.error('[InventoryTransactionController] PendingApprove error:', error);
+      return res.status(500).json({ success: false, message: error.message || 'Failed to approve pending action' });
+    }
+  },
+
+  // Reject pending action
+  pendingReject: async (req, res) => {
+    const t = await sequelize.transaction();
+    try {
+      const { id } = req.params;
+      const approver = req.body.approver_id || null;
+      const remarks = req.body.remarks || null;
+
+      const rejected = await InventoryTransactionRepo.rejectPendingAction(id, approver, remarks);
+      if (!rejected) {
+        await t.rollback();
+        return res.status(404).json({ success: false, message: 'No pending action found' });
+      }
+
+      await t.commit();
+      return res.status(200).json({ success: true, message: 'Pending action rejected' });
+    } catch (error) {
+      await t.rollback();
+      console.error('[InventoryTransactionController] PendingReject error:', error);
+      return res.status(500).json({ success: false, message: error.message || 'Failed to reject pending action' });
     }
   },
 };

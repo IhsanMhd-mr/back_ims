@@ -34,4 +34,14 @@ router.patch('/approve/:id', InventoryTransactionController.approve);
 // Reject transaction
 router.patch('/reject/:id', InventoryTransactionController.reject);
 
+// Update transaction (record editor in change_history)
+router.patch('/update/:id', InventoryTransactionController.updateTransaction);
+
+// Soft delete transaction
+router.delete('/delete/:id', InventoryTransactionController.deleteTransaction);
+
+// Approve or reject pending edit/delete actions
+router.patch('/pending/approve/:id', InventoryTransactionController.pendingApprove);
+router.patch('/pending/reject/:id', InventoryTransactionController.pendingReject);
+
 export default router;
