@@ -4,7 +4,9 @@ import 'dotenv/config';
 import sequelize, { testConnection } from "./config/db.js";
 
 // Import routes
+import authRouter from "./routes/auth.router.js";
 import userRouter from "./routes/user.router.js";
+import userManagementRouter from "./routes/user-management.router.js";
 import matRouter from "./routes/mat.router.js";
 import productRouter from "./routes/product.router.js";
 import stockRouter from "./routes/stock.router.js";
@@ -141,7 +143,9 @@ const initializeServer = async () => {
         app.use(cacheMiddleware);
 
         // Routes
+        app.use("/auth", authRouter);
         app.use("/users", userRouter);
+        app.use("/user-management", userManagementRouter);
         app.use("/material", matRouter);
         app.use("/product", productRouter);
         app.use("/stock", stockRouter);

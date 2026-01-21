@@ -9,9 +9,11 @@
     "seed": "node src/scripts/seed.js",
     "bulk": "node src/scripts/bulk-upload.js",
     "migrate:sql": "node db/run-migrations.js",
+    "migrate:run-file": "node db/run-migration.js",
     "migrate:drop-discount": "node db/run-drop-discount.js",
     "seed:bills": "node db/run-seed-bills.js",
     "migrate:performance": "node db/run-performance-migration.js",
+    "backfill:usernames": "node src/scripts/backfill-usernames.js",
     "diagnose": "node db/diagnose-performance.js"
   },
   "keywords": [],
@@ -27,10 +29,10 @@
     "express": "^5.1.0",
     "jsonwebtoken": "^9.0.2",
     "multer": "^2.0.2",
-    
     "pg": "^8.16.3",
     "pg-hstore": "^2.3.4",
     "sequelize": "^6.37.7",
+    "ua-parser-js": "^2.0.8",
     "validator": "^13.15.15"
   },
   "devDependencies": {

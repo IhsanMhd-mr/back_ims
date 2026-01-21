@@ -178,7 +178,7 @@ npx sequelize-cli db:migrate
 ### Before Testing:
 - [ ] Database schema updated with new columns
 - [ ] Server restarted after code changes
-- [ ] Environment variables configured (PORT, SECRET, DB credentials)
+- [ ] Environment variables configured (PORT, JWT_SECRET, DB credentials)
 - [ ] Database connection successful
 
 ### Test Each API:

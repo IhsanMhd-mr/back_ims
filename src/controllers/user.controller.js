@@ -4,8 +4,31 @@ import UserRepo from "../repositories/user.repository.js";
 const UserController = {
   registerUser: async (req, res) => {
     try {
-      const { email, password, firstName,lastName,contactNumber,gender,role } = req.body;
-      const result = await UserService.registerUser(email, password, firstName,lastName,contactNumber,gender,role );
+      console.log('[UserController] ===>>>--     :', req.body);
+      // Support both camelCase and snake_case incoming payloads and include username/nic
+      const username = req.body.username || req.body.user_name || req.body.userName || null;
+      const email = req.body.email || null;
+      const password = req.body.password || null;
+      const firstName = req.body.firstName || req.body.first_name || null;
+      const lastName = req.body.lastName || req.body.last_name || null;
+      const contactNumber = req.body.contactNumber || req.body.contact_number || null;
+      const nic = req.body.nic || req.body.NIC || null;
+      const gender = req.body.gender || null;
+      const role = req.body.role || 'user';
+
+      console.log(`[UserController] Register user request: 
+        user_id=${req.body.user_id || ''},
+        username=${username},
+        email=${email}, 
+        firstName=${firstName}, 
+        lastName=${lastName}, 
+        contactNumber=${contactNumber}, 
+        nic=${nic},
+        gender=${gender}, 
+        role=${role}`);
+
+      // Call service with correct parameter order: (email, username, password, firstName, lastName, contactNumber, role)
+      const result = await UserService.registerUser(email, username, password, firstName, lastName, contactNumber, role);
       if (result.status) {
         res.status(200).json({
           response_code: 200,

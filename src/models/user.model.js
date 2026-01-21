@@ -13,6 +13,11 @@ export const User = sequelize.define(
             type: DataTypes.STRING,
             allowNull: false,
         },
+        username: {
+            type: DataTypes.STRING,
+            allowNull: true,
+            unique: true,
+        },
         nic: {
             type: DataTypes.STRING,
             allowNull: true,

@@ -30,6 +30,7 @@ const BillController = {
 
       console.log('------>>> [BillController] Step 2: Fetching products for variantIds:', variantIds);
       const dbProducts = await Product.findAll({ where: { variant_id: variantIds } });
+      console.log('------>>> [BillController] Step 2a: dbProducts found:', dbProducts.length, dbProducts.map(d => d.variant_id));
       const productMap = new Map(dbProducts.map((p) => [String(p.variant_id), p]));
 
       const itemsToCreate = [];
@@ -61,7 +62,7 @@ const BillController = {
         });
       }
 
-      console.log('------>>> [BillController] Step 4: Items to create:', itemsToCreate);
+      console.log('------>>> [BillController] Step 4: Items to create:', itemsToCreate.length, itemsToCreate.map(i => ({ product_name: i.product_name, variant_id: i.variant_id, quantity: i.quantity })));
       const billDiscountPercent = Number(body.discount_percent || 0);
       let finalTotal = parseFloat((totalBeforeBillDiscount * (1 - billDiscountPercent / 100)).toFixed(2));
       if (finalTotal < 0) finalTotal = 0;
@@ -80,7 +81,9 @@ const BillController = {
 
       console.log('------>>> [BillController] Step 6: Creating item sales');
       const createRows = itemsToCreate.map((it) => ({ ...it, bill_id: billRec.id }));
+      console.log('------>>> [BillController] Step 6a: createRows count:', createRows.length);
       const createdItems = await ItemSale.bulkCreate(createRows, { transaction: t });
+      console.log('------>>> [BillController] Step 6b: createdItems count:', Array.isArray(createdItems) ? createdItems.length : (createdItems ? 1 : 0));
 
       await t.commit();
       const elapsed = Date.now() - startTime;

@@ -1,25 +1,74 @@
-import { verify } from 'jsonwebtoken';
+import { verifyToken } from '../utils/jwt.util.js';
+import SessionService from '../services/session.service.js';
 
-const authMiddleware = (req, res, next) => {
-    // correlate auth checks with traceId when available
-    const traceId = req.traceId || req.requestId || 'no-trace';
-    const token = req.headers['authorization'];
+/**
+ * Enhanced Authentication Middleware with Device-Based Session Validation
+ * Validates JWT token and ensures session is active and not expired
+ * Tracks activity on authenticated sessions
+ */
+const authMiddleware = async (req, res, next) => {
+  const traceId = req.traceId || req.requestId || 'no-trace';
+  const authHeader = req.headers['authorization'];
 
-    if (!token) {
-        console.warn(`[AuthMiddleware][${traceId}] No token provided`);
-        return res.status(401).json({ message: 'No token provided', traceId });
+  if (!authHeader) {
+    console.warn(`[AuthMiddleware][${traceId}] No authorization header provided`);
+    return res.status(401).json({
+      success: false,
+      message: 'No token provided',
+      traceId,
+    });
+  }
+
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : authHeader;
+
+  try {
+    const decoded = verifyToken(token);
+
+    const userId = decoded.user_id || decoded.userId;
+    const sessionId = decoded.session_id;
+
+    if (!userId) {
+      console.warn(`[AuthMiddleware][${traceId}] No user_id in token`);
+      return res.status(403).json({
+        success: false,
+        message: 'Invalid token payload',
+        traceId,
+      });
     }
 
-    verify(token, process.env.JWT_SECRET, (err, decoded) => {
-        if (err) {
-            console.warn(`[AuthMiddleware][${traceId}] Token authentication failed:`, err?.message || err);
-            return res.status(403).json({ message: 'Failed to authenticate token', traceId });
-        }
+    if (sessionId) {
+      const sessionValidation = await SessionService.validateSession(sessionId);
+      if (!sessionValidation.valid) {
+        console.warn(`[AuthMiddleware][${traceId}] Session invalid - ${sessionValidation.message}`);
+        return res.status(403).json({
+          success: false,
+          message: sessionValidation.message,
+          code: 'SESSION_INVALID',
+          traceId,
+        });
+      }
 
-        req.userId = decoded.id;
-        console.log(`[AuthMiddleware][${traceId}] Authenticated userId=${req.userId}`);
-        next();
+      await SessionService.updateActivity(sessionId);
+      req.sessionId = sessionId;
+      req.session_id = sessionId;
+    }
+
+    req.userId = userId;
+    req.user = {
+      id: userId,
+      ...decoded,
+    };
+
+    console.log(`[AuthMiddleware][${traceId}] Authenticated - UserId: ${userId}, SessionId: ${sessionId || 'N/A'}`);
+    next();
+  } catch (err) {
+    console.warn(`[AuthMiddleware][${traceId}] Token verification failed:`, err?.message);
+    return res.status(403).json({
+      success: false,
+      message: 'Failed to authenticate token',
+      traceId,
     });
+  }
 };
 
 export default authMiddleware;

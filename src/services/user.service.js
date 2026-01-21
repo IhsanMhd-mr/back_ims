@@ -2,9 +2,8 @@ import UserRepo from "../repositories/user.repository.js"
 // import AdminRepo from "../Repositories/adminRepository.js"
 import bcrypt from "bcrypt";
 import validator from "validator";
-import jwt from 'jsonwebtoken';
+import { generateAccessToken } from "../utils/jwt.util.js";
 // import nodemailer from 'nodemailer';
-import sequelize from "../config/db.js"
 // import * as fireBaseService from "../Services/firebase.service.js";
 
 const UserService = {
@@ -17,8 +16,16 @@ const UserService = {
     return passwordRegex.test(password);
   },
   //user registration 
-  registerUser: async (email, password, firstName, lastName, contactNumber, role) => {
+  registerUser: async (email, username, password, firstName, lastName, contactNumber, role) => {
     try {
+      // Basic required field validation
+      if (!email || !password) {
+        return { status: false, message: 'Email and password are required' };
+      }
+
+      if (!UserService.validatorEmail(email)) {
+        return { status: false, message: 'Email is invalid' };
+      }
       // const existingAdmin = await AdminRepo.getAdminByEmail(email);
       // if (existingAdmin) {
       //   return {
@@ -26,55 +33,34 @@ const UserService = {
       //     message: 'Email already exists!'
       //   };
       // }
+      // Check email uniqueness
       const existingUser = await UserRepo.getUserByEmail(email);
-      if (existingUser) {
-        return {
-          status: false,
-          message: 'User with this email already exists!'
-        };
+      if (existingUser) return { status: false, message: 'User with this email already exists!' };
+
+      // Check username uniqueness (if provided)
+      if (username) {
+        const existingByUsername = await UserRepo.getUserByIdentifier(username);
+        if (existingByUsername) return { status: false, message: 'Username already taken' };
       }
 
-      if (!UserService.validatorEmail(email)) {
-        return {
-          status: false,
-          message: "Email is invalid!"
-        };
-      }
-
-      // if (!UserService.validatorPassword(password)) {
-      //   return {
-      //     status: false,
-      //     message: "Password must have at least one capital letter, one lowercase letter, one number, and one special character"
-      //   };
-      // }
-
+      // Hash password
       const encrypted_pw = await bcrypt.hash(password, 10);
-      await sequelize.sync();
-      const result = await UserRepo.registerUser(email, encrypted_pw, firstName, lastName, contactNumber, role);
-      if (result) {
-        // Token generated for registration
-        const user = await UserRepo.getUserByEmail(email);
-        const token = jwt.sign(
-          { userId: user.id, role: user.role },
-          process.env.SECRET,
-          { expiresIn: 259200 }
+      console.log(`---<<<<<< Generated encrypted password >>>>>---\n        encrypted_pw: ${encrypted_pw}\n        `);
 
-        );
-        // if (user.role == "actor") {
-        //   const actor = await ActorRepo.createActorProfile(user.id)
-        // }
-        // else if (user.role == "crew") {
-        //   const crew = await crewRepo.createCrewProfile(user.id)
-        // }
-        // else if (user.role == "director" || "producer") {
-        //   const directorOrProducer = await DirectorRepo.createDirectorProfile(user.id)
-        // }
+      const createdUser = await UserRepo.registerUser(email, username, encrypted_pw, firstName, lastName, contactNumber, role);
+      if (createdUser) {
+        // Token generated for registration
+        const user = createdUser; // repository now returns the created user
+        // Use centralized token generator
+        const token = generateAccessToken({ user_id: user.id });
+        
         return {
           status: true,
           message: 'User registered successfully',
           token: token,
           userId: user.id,
-          jobTitle: user.jobTitle
+          jobTitle: user.jobTitle,
+          user: user
         };
       }
 
@@ -85,9 +71,9 @@ const UserService = {
 
 
 
-  userLogin: async (email, password) => {
+  userLogin: async (identifier, password) => {
     try {
-      const user = await UserRepo.getUserByEmail(email);
+      const user = await UserRepo.getUserByIdentifier(identifier);
       if (!user) {
         return {
           status: false,
@@ -105,28 +91,20 @@ const UserService = {
       } else {
         //token generated for login
         if (user) {
-          const token = jwt.sign(
-            { userId: user.id, role: user.role },
-            process.env.SECRET,
-            { expiresIn: 259200 }
-          )
+          const token = generateAccessToken({ user_id: user.id });
 
-          const deactivatedUser = await UserRepo.getUserByEmailAdminActivate(email);
-          let access = {
-            access: "approved",
-            adminActive: (deactivatedUser.dataValues.adminActive),
-            // userActive: deactivatedUser.dataValues.userActive
-          }
-          if (deactivatedUser && (!deactivatedUser.dataValues.adminActive
-            // || !deactivatedUser.dataValues.userActive
-          )) {
-            access.access = "denied"
+          // Use user record to determine admin_active status
+          const access = {
+            access: user.admin_active === false ? 'denied' : 'approved',
+            adminActive: user.admin_active,
+          };
 
+          if (!user.admin_active) {
             return {
               status: false,
-              message: `Account Deactivated by Admin. Contact support! `,
+              message: `Account Deactivated by Admin. Contact support!`,
               access: access,
-              user: deactivatedUser
+              user: user,
             };
           }
 
@@ -135,7 +113,7 @@ const UserService = {
             message: 'Login Successfully!',
             token: token,
             access: access,
-            user: user
+            user: user,
           };
         } else {
           return {

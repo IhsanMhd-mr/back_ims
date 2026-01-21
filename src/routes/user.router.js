@@ -7,7 +7,7 @@ import upload from "../config/config.multer.js";
 
 
 router.post("/register", UserController.registerUser);
-// router.post("/login", UserController.userLogin);
+router.post("/login", UserController.userLogin);
 // router.patch("/updateUserAccess/:id",UserController.updateUserAccess)
 // router.put("/changePassword/id", authentication.authenticateToken,UserController.changeUserPassword)
 
