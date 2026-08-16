@@ -1,3 +1,6 @@
+> **ARCHIVED — 2026-08-16.** Describes an earlier implementation and is no longer
+> accurate. Retained for history only. Current docs: `ims/docs/BE/` · `ims/docs/FE/`.
+
 # ⚡ QUICK FIX - Performance Issues (30 Second Delays)
 
 ## 🔥 CRITICAL - Run This Now

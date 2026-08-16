@@ -1,3 +1,6 @@
+> **ARCHIVED — 2026-08-16.** Describes an earlier implementation and is no longer
+> accurate. Retained for history only. Current docs: `ims/docs/BE/` · `ims/docs/FE/`.
+
 # Stock Current Value - Function Flow
 
 Complete flow of how stock quantity updates cascade through the system and refresh current stock values.
