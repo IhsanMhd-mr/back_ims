@@ -45,6 +45,20 @@ const StockRepo = {
             const offset = (page - 1) * limit;
             const where = { ...filters };
 
+            // Range filters are not columns - translate them before they reach
+            // Sequelize, or `where.cost_min` would be treated as a field and
+            // throw. Partial ranges (only min, or only max) are supported.
+            if (filters.cost_min !== undefined || filters.cost_max !== undefined) {
+                const costCond = {};
+                if (filters.cost_min !== undefined) costCond[Op.gte] = filters.cost_min;
+                if (filters.cost_max !== undefined) costCond[Op.lte] = filters.cost_max;
+                where.cost = costCond;
+                delete where.cost_min;
+                delete where.cost_max;
+            }
+            // Substring match: `tags` is free text, so an exact match is useless.
+            if (filters.tags) where.tags = { [Op.iLike]: `%${filters.tags}%` };
+
             // Support date field filters (DATEONLY: 2025-12-05)
             if (filters.date) {
                 where.date = filters.date;

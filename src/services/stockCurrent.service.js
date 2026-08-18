@@ -75,7 +75,7 @@ const StockCurrentService = {
                     if (lastSummary) current_quantity = Number(lastSummary.closing_qty) || 0;
                     for (const record of stockRecords) {
                         const qty = Number(record.qty || 0);
-                        const cost = Number(record.unit_cost || 0);
+                        const cost = Number(record.cost || 0);
                         if (record.movement_type === 'IN') current_quantity += qty;
                         else if (record.movement_type === 'OUT') current_quantity -= qty;
                         last_movement_date = record.date;
@@ -160,7 +160,7 @@ const StockCurrentService = {
                         if (lastSummary) current_quantity = Number(lastSummary.closing_qty) || 0;
                         for (const record of stockRecords) {
                             const qty = Number(record.qty || 0);
-                            const cost = Number(record.unit_cost || 0);
+                            const cost = Number(record.cost || 0);
                             if (record.movement_type === 'IN') current_quantity += qty;
                             else if (record.movement_type === 'OUT') current_quantity -= qty;
                             last_movement_date = record.date;

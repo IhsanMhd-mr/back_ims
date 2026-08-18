@@ -2,6 +2,8 @@
 
 Express 5 + Sequelize 6 + PostgreSQL REST API for the IMS inventory management system. Serves the `frontend-2` SPA on port **3000**.
 
+> **IMS is a partially-implemented, actively-developed system — not yet an MVP.** Some capabilities are unfinished, some were deliberately switched off, and some code is left over from earlier schema migrations. Before treating anything as broken, read `ims/docs/AI_REFERENCE.md`, which carries a per-feature status matrix. **Do not delete unused code without asking** — much of it is stalled work in progress.
+
 The service manages an **append-oriented stock ledger**: every inventory movement is a row in `stock_records` carrying a positive quantity and a direction (`IN`/`OUT`). On-hand quantities and monthly reports are *derived* from that ledger rather than stored as mutable counters. Around it sit a product/material catalogue, a draft-and-approve pipeline for goods movement (receipt, returns, wastage, adjustments), billing, and template-driven conversion/production.
 
 ---
@@ -73,7 +75,7 @@ Every variable actually read by the code. Never commit values.
 | `npm run seed:bills` | `node db/run-seed-bills.js` | **fails** — SQL file missing |
 | `npm run migrate:performance` | `node db/run-performance-migration.js` | **fails** — SQL file missing |
 
-> The four failing scripts reference `.sql` files that do not exist anywhere in the repository. `.gitignore` contains a blanket `*.sql` rule, so they were never committed. Schema is managed by `sequelize.sync()` at boot instead.
+> The four failing scripts reference `.sql` files that do not exist anywhere in the repository. `.gitignore` contains a blanket `*.sql` rule, so they were never committed and are **not recoverable from history**. Schema is managed by `sequelize.sync()` at boot instead — which means a populated database currently cannot be evolved. Status: `PARTIALLY IMPLEMENTED`.
 
 ---
 
@@ -183,7 +185,7 @@ Full tables: `ims/docs/BE/API_REFERENCE.md`. Postman collections: `docs/postman/
 
 **Current values & summaries** — every stock write refreshes `stock_current_values` (a derived cache). A scheduler polls hourly and, on the 1st at 02:00, writes per-item monthly opening/in/out/closing rows.
 
-> **Completing a bill does not deduct stock.** The call is commented out at `src/controllers/bill.controller.js:179`. Sales are recorded financially but never leave the ledger — see `ims/docs/KNOWN_ISSUES.md`.
+> **Completing a bill does not deduct stock.** This is `DELIBERATELY DISABLED`, not unfinished: the feature worked (added `ae29462`, 2025-12-06) and was commented out on 2026-01-05 during a performance pass (`221dbd1`, `src/controllers/bill.controller.js:179`). The reason is unrecorded. Sales are recorded financially but never leave the ledger — see `ims/docs/KNOWN_ISSUES.md` D1.
 
 ---
 
@@ -209,6 +211,6 @@ Canonical docs live in the parent workspace at `ims/docs/BE/`:
 | `AUTH_AND_SECURITY.md` | The actual security state |
 | `OPERATIONS.md` | Scripts, env vars, migrations, cron |
 
-Also `ims/docs/KNOWN_ISSUES.md` and `ims/docs/DOMAIN/BUSINESS_LIFECYCLE.md`.
+Also `ims/docs/KNOWN_ISSUES.md` and `ims/docs/DOMAIN/` (business overview, flows, lifecycles).
 
 `docs/archive/` in this repository holds superseded documentation retained for history — it describes lowercase enums and an eight-value stock status that the code does not use. Do not implement against it.
