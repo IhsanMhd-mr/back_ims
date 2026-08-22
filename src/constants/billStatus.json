@@ -1,0 +1,9 @@
+{
+  "_sync_note": "Sibling of frontend-2/src/config/billStatuses.json — same 3 entries, kept in sync by hand (frontend and backend are hosted separately, no shared filesystem at runtime). See docs/BE/AI_REFERENCE.md, 'Shared enum pattern' section, before adding/changing a value.",
+  "billStatuses": [
+    { "value": "PENDING", "label": "⏳ Pending", "tone": "warning", "description": "Awaiting approval" },
+    { "value": "COMPLETED", "label": "✅ Completed", "tone": "success", "description": "Bill completed" },
+    { "value": "REJECTED", "label": "❌ Rejected", "tone": "danger", "description": "Bill rejected" },
+    { "value": "CANCELLED", "label": "🚫 Cancelled", "tone": "neutral", "description": "Bill cancelled" }
+  ]
+}

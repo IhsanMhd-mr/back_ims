@@ -38,6 +38,8 @@ const UserRepo = {
         where: {
           id: userId,
         },
+        // SECURITY: never return the password hash on a read path.
+        attributes: { exclude: ['password'] },
       });
       return result;
     } catch (error) {
@@ -64,7 +66,11 @@ const UserRepo = {
         where,
         order,
         limit,
-        offset
+        offset,
+        // SECURITY: never return the password hash on a read path. Login is
+        // unaffected — it uses getUserByEmail, which must keep the column for
+        // bcrypt.compare().
+        attributes: { exclude: ['password'] }
       });
       return {
         success: true,

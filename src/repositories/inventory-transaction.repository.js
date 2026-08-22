@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import { InventoryTransactionHistory } from '../models/inventory-transaction.model.js';
 import sequelize from '../config/db.js';
 
@@ -57,11 +58,20 @@ const InventoryTransactionRepo = {
     }
   },
 
-  // Get pending transactions (DRAFT status)
-  async getPending() {
+  // Get pending transactions (DRAFT status), with optional filters.
+  // Extension point: adding a new advanced-filter field (e.g. `location`, once
+  // that column exists) is one more `if (filters.x) where.x = ...` line here —
+  // the controller/frontend already forward the whole filters object through.
+  async getPending(filters = {}) {
     try {
+      const where = { status: 'DRAFT' };
+      if (filters.search) {
+        where.transaction_number = { [Op.iLike]: `%${filters.search}%` };
+      }
+      if (filters.created_by) where.created_by = filters.created_by;
+
       const transactions = await InventoryTransactionHistory.findAll({
-        where: { status: 'DRAFT' },
+        where,
         order: [['createdAt', 'DESC']],
       });
       return transactions;
