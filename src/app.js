@@ -1,6 +1,5 @@
 import express from "express";
 import cors from "cors";
-import 'dotenv/config';
 import sequelize, { testConnection } from "./config/db.js";
 
 // Import routes

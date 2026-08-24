@@ -13,8 +13,6 @@ export default function cacheMiddleware(req, res, next) {
   if (res.locals && res.locals.noCache) return next();
 
   const key = (res.locals && res.locals.cacheKey) ? res.locals.cacheKey : req.originalUrl;
-  const ttl = (res.locals && res.locals.cacheTTL) ? res.locals.cacheTTL : DEFAULT_CACHE_TTL;
-  const tags = (res.locals && res.locals.cacheTags) ? res.locals.cacheTags : null;
 
   (async () => {
     try {
@@ -33,6 +31,14 @@ export default function cacheMiddleware(req, res, next) {
 
     res.json = async (body) => {
       try {
+        // Read ttl/tags here, not before `next()` — controllers set
+        // `res.locals.cacheTags`/`cacheTTL` while handling the request, which
+        // runs after this middleware calls `next()`. Reading them upfront (as
+        // this used to) always saw `undefined`, silently no-op'ing every tag,
+        // so `cache.invalidateTag(...)` never had anything to invalidate.
+        const ttl = (res.locals && res.locals.cacheTTL) ? res.locals.cacheTTL : DEFAULT_CACHE_TTL;
+        const tags = (res.locals && res.locals.cacheTags) ? res.locals.cacheTags : null;
+
         // Store the body in cache asynchronously; don't await to avoid delaying response
         if (Array.isArray(tags) && tags.length > 0 && cache.setWithTags) {
           cache.setWithTags(key, body, ttl, tags).catch((e) => console.error('[cacheMiddleware] write error', e));

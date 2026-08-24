@@ -4,6 +4,13 @@ import StockRepo from '../repositories/stock.repository.js';
 import { ProductRepo } from '../repositories/product.repository.js';
 import MaterialRepo from '../repositories/mat.repository.js';
 import sequelize from '../config/db.js';
+import { cache } from '../utils/cache.js';
+
+// All GET responses that list/read inventory transactions are tagged with this
+// so approve/create/reject can invalidate them in one call instead of going
+// stale for up to DEFAULT_CACHE_TTL seconds (was I5/S7 in KNOWN_ISSUES.md —
+// cacheMiddleware never had its writes paired with an invalidation).
+const CACHE_TAG = 'inventory-transactions';
 
 const InventoryTransactionController = {
   // Create a new inventory transaction (DRAFT status)
@@ -67,6 +74,7 @@ const InventoryTransactionController = {
       const newTransaction = await InventoryTransactionRepo.create(transactionData);
 
       await t.commit();
+      await cache.invalidateTag(CACHE_TAG);
       return res.status(201).json({
         success: true,
         message: 'Inventory transaction created successfully',
@@ -85,6 +93,7 @@ const InventoryTransactionController = {
   // Get transaction by ID
   getById: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { id } = req.params;
       const transaction = await InventoryTransactionRepo.getById(id);
 
@@ -111,6 +120,7 @@ const InventoryTransactionController = {
   // Get all transactions
   getAll: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { transaction_type, status, created_by } = req.query;
       const filters = {};
       if (transaction_type) filters.transaction_type = transaction_type;
@@ -132,10 +142,13 @@ const InventoryTransactionController = {
     }
   },
 
-  // Get pending transactions
+  // Get pending transactions. Optional query params: `search` (substring match
+  // on transaction_number), `created_by` (advanced filter by user).
   getPending: async (req, res) => {
     try {
-      const transactions = await InventoryTransactionRepo.getPending();
+      res.locals.cacheTags = [CACHE_TAG];
+      const { search, created_by } = req.query;
+      const transactions = await InventoryTransactionRepo.getPending({ search, created_by });
 
       return res.status(200).json({
         success: true,
@@ -316,6 +329,7 @@ const InventoryTransactionController = {
       );
 
       await t.commit();
+      await cache.invalidateTag(CACHE_TAG);
 
       return res.status(200).json({
         success: true,
@@ -363,6 +377,7 @@ const InventoryTransactionController = {
         user_id: rejected_by,
         remarks: approval_remarks,
       });
+      await cache.invalidateTag(CACHE_TAG);
 
       return res.status(200).json({
         success: true,
@@ -381,6 +396,7 @@ const InventoryTransactionController = {
   // Get approval history for a transaction
   getApprovalHistory: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { id } = req.params;
 
       const transaction = await InventoryTransactionRepo.getById(id);
@@ -454,6 +470,7 @@ const InventoryTransactionController = {
   // View extensive approval history details
   viewApprovalHistory: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { id } = req.params;
 
       const transaction = await InventoryTransactionRepo.getById(id);
@@ -540,6 +557,7 @@ const InventoryTransactionController = {
   // Get GRN transactions (unapproved + created by user)
   getGRN: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'GRN',
@@ -563,6 +581,7 @@ const InventoryTransactionController = {
   // Get Customer Return transactions (unapproved + created by user)
   getCustomerReturns: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'CUSTOMER_RETURN',
@@ -586,6 +605,7 @@ const InventoryTransactionController = {
   // Get Vendor Return transactions (unapproved + created by user)
   getVendorReturns: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'VENDOR_RETURN',
@@ -609,6 +629,7 @@ const InventoryTransactionController = {
   // Get Wastage transactions (unapproved + created by user)
   getWastage: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'WASTAGE',
@@ -632,6 +653,7 @@ const InventoryTransactionController = {
   // Get Stock Adjustment transactions (unapproved + created by user)
   getAdjustments: async (req, res) => {
     try {
+      res.locals.cacheTags = [CACHE_TAG];
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'ADJUSTMENT',

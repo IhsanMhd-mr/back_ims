@@ -4,6 +4,12 @@ import { Bill } from '../models/bill.model.js';
 import { ItemSale } from '../models/item-sale.model.js';
 import { BillRepo } from '../repositories/bill.repository.js';
 import StockService from '../services/stock.service.js';
+import billStatusConfig from '../constants/billStatus.json' with { type: 'json' };
+
+// Sibling of frontend-2/src/config/billStatuses.json — see docs/BE/AI_REFERENCE.md,
+// "Shared enum pattern," before adding/changing a value. Kept in sync by hand since
+// frontend and backend are hosted separately (no shared filesystem at runtime).
+const BILL_STATUSES = billStatusConfig.billStatuses.map((s) => s.value);
 
 const BillController = {
   // Create a bill from product IDs and quantities in the request body.
@@ -162,7 +168,7 @@ const BillController = {
       const status = String(req.params.status || '').trim().toUpperCase();
       
       if (!id) return res.status(400).json({ success: false, message: 'Invalid bill id' });
-      if (!['PENDING', 'COMPLETED', 'REJECTED'].includes(status)) {
+      if (!BILL_STATUSES.includes(status)) {
         return res.status(400).json({ success: false, message: `Invalid status: ${status}` });
       }
       

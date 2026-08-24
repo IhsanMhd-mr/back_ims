@@ -2,6 +2,7 @@ import ConversionRepo from '../repositories/conversion.repository.js';
 import StockRepo from '../repositories/stock.repository.js';
 import { Stock, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { Op } from 'sequelize';
+import { consumeFIFO, produceStock } from '../services/stockMovement.service.js';
 
 /**
  * Conversion Controller
@@ -204,99 +205,27 @@ const ConversionController = {
         stockValidation.push(stock);
       }
 
-      // Step 2: Create OUT movements for inputs
-      const outMovements = [];
-      let totalInputCost = 0;
-
-      for (const input of inputs) {
-        // Get FIFO batches
-        const batches = await Stock.findAll({
-          where: {
-            sku: input.sku,
-            item_type: input.item_type,
-            status: 'ACTIVE',
-          },
-          order: [['date', 'ASC']],
-          transaction: t,
-        });
-
-        let remainingQty = input.qty;
-        let inputCost = 0;
-
-        for (const batch of batches) {
-          if (remainingQty <= 0) break;
-
-          const qtyToRemove = Math.min(batch.qty, remainingQty);
-          inputCost += qtyToRemove * batch.cost;
-
-          // Create OUT movement
-          // MATERIAL OUT -> source: 'PRODUCTION' (used in production)
-          const outMovement = await Stock.create(
-            {
-              item_type: input.item_type,
-              fk_id: input.fk_id,
-              sku: input.sku,
-              variant_id: input.variant_id,
-              item_name: input.item_name,
-              batch_number: batchNumber,
-              qty: qtyToRemove,
-              unit: input.unit,
-              cost: batch.cost,
-              date: new Date().toISOString().split('T')[0],
-              movement_type: 'OUT',
-              source: 'PRODUCTION',
-              description: `Spent in conversion: ${conversionRef}`,
-              status: 'ACTIVE',
-              createdBy: userId,
-            },
-            { transaction: t }
-          );
-
-          outMovements.push(outMovement);
-          remainingQty -= qtyToRemove;
-
-          // Update batch qty
-          batch.qty -= qtyToRemove;
-          if (batch.qty <= 0) {
-            await batch.update({ status: 'INACTIVE' }, { transaction: t });
-          } else {
-            await batch.save({ transaction: t });
-          }
-        }
-
-        totalInputCost += inputCost;
-      }
+      // Step 2: Create OUT movements for inputs (FIFO consume — shared with
+      // Production's execute path, see stockMovement.service.js)
+      const { outMovements, totalCost: totalInputCost } = await consumeFIFO(inputs, {
+        transaction: t,
+        batchNumber,
+        source: 'PRODUCTION',
+        buildDescription: () => `Spent in conversion: ${conversionRef}`,
+        createdBy: userId,
+      });
 
       // Step 3: Create IN movements for outputs
-      const inMovements = [];
+      const { inMovements } = await produceStock(outputs, {
+        transaction: t,
+        batchNumber,
+        source: 'PRODUCTION',
+        buildDescription: () => `Produced in conversion: ${conversionRef}`,
+        createdBy: userId,
+      });
 
-      for (const output of outputs) {
-        // PRODUCT IN -> source: 'PRODUCTION' (produced)
-        const inMovement = await Stock.create(
-          {
-            item_type: output.item_type,
-            fk_id: output.fk_id,
-            sku: output.sku,
-            variant_id: output.variant_id,
-            item_name: output.item_name,
-            batch_number: batchNumber,
-            qty: output.qty,
-            unit: output.unit,
-            cost: output.cost || 0,
-            date: new Date().toISOString().split('T')[0],
-            movement_type: 'IN',
-            source: 'PRODUCTION',
-            description: `Produced in conversion: ${conversionRef}`,
-            status: 'ACTIVE',
-            createdBy: userId,
-          },
-          { transaction: t }
-        );
-
-        inMovements.push(inMovement);
-      }
-
-      // Step 4: Create conversion record
+      // Step 4: Create conversion record — inside the same transaction as
+      // the stock movements above (previously a separate, non-atomic write).
       const recordResult = await ConversionRepo.createConversionRecord({
         conversion_ref: conversionRef,
         template_id,
@@ -318,7 +247,7 @@ const ConversionController = {
         total_input_cost: totalInputCost,
         notes,
         created_by: userId,
-      });
+      }, { transaction: t });
 
       if (!recordResult.success) {
         await t.rollback();

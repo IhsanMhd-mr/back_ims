@@ -19,16 +19,32 @@ const StockSummaryController = {
       if (year && month) {
         const mm = String(month).padStart(2, '0');
         where.date = `${year}-${mm}-01`;
+      } else if (year) {
+        // KNOWN_ISSUES N8: with only a year supplied the date clause was skipped
+        // entirely, so the "year" tab returned every summary for every year.
+        where.date = { [Op.gte]: `${year}-01-01`, [Op.lte]: `${year}-12-31` };
       }
       if (req.query.item_type) where.item_type = req.query.item_type;
       if (req.query.sku) where.sku = req.query.sku;
       if (req.query.variant_id) where.variant_id = req.query.variant_id;
-      
-      const rows = await StockMonthlySummary.findAll({ 
-        where, 
-        order: [['date', 'DESC'], ['item_type', 'ASC'], ['sku', 'ASC']] 
+
+      // KNOWN_ISSUES N7: page/limit were ignored and no `meta` was returned, so
+      // client pagination refetched the identical full result set every time.
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.max(1, Number(req.query.limit) || 20);
+      const offset = (page - 1) * limit;
+
+      const { rows, count: total } = await StockMonthlySummary.findAndCountAll({
+        where,
+        order: [['date', 'DESC'], ['item_type', 'ASC'], ['sku', 'ASC']],
+        limit,
+        offset,
       });
-      return res.status(200).json({ success: true, data: rows });
+      return res.status(200).json({
+        success: true,
+        data: rows,
+        meta: { total, page, limit, pages: Math.ceil(total / limit) },
+      });
     } catch (err) {
       return res.status(500).json({ success: false, message: err.message });
     }
@@ -248,7 +264,12 @@ const StockSummaryController = {
           const closing_value = opening_value + in_value - out_value;
 
           const payload = {
-            month: monthDate,
+            // KNOWN_ISSUES N3: this keyed on `month`, but StockMonthlySummary
+            // declares `date` (DATEONLY, NOT NULL). Every group therefore threw
+            // on an unknown attribute + a missing required column, the errors
+            // were swallowed, and the endpoint returned success having written
+            // nothing.
+            date: monthDate,
             item_type: g.item_type,
             fk_id: Number(g.fk_id),
             sku: g.sku || null,
@@ -266,7 +287,7 @@ const StockSummaryController = {
           };
 
           // Upsert: update if exists, create if not
-          const where = { month: monthDate, item_type: payload.item_type, fk_id: payload.fk_id };
+          const where = { date: monthDate, item_type: payload.item_type, fk_id: payload.fk_id };
           const [record, isCreated] = await StockMonthlySummary.findOrCreate({ 
             where, 
             defaults: payload 

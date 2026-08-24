@@ -4,6 +4,7 @@ import { Stock } from '../models/stock.model.js';
 import { refreshCurrentValueBulk } from '../models/stock.model.js';
 import ConversionRepo from './conversion.repository.js';
 import { Op } from 'sequelize';
+import { consumeFIFO, produceStock } from '../services/stockMovement.service.js';
 
 /**
  * Production Repository
@@ -216,96 +217,39 @@ const ProductionRepo = {
         .toUpperCase()}`;
       const batchNumber = productionRef;
 
-      // Step 2: Deduct materials (create OUT movements)
-      const outMovements = [];
-      let totalInputCost = 0;
-
-      for (const material of requirements.data.materials) {
-        // Get FIFO batches
-        const batches = await Stock.findAll({
-          where: {
-            sku: material.sku,
-            item_type: material.item_type,
-            status: 'ACTIVE',
-            qty: { [Op.gt]: 0 },
-          },
-          order: [['date', 'ASC']],
+      // Step 2: Deduct materials (create OUT movements) — FIFO consume,
+      // shared with Conversion's execute path, see stockMovement.service.js.
+      // NOTE: requirements.data.materials (built in calculateRequirements'
+      // materialAvailability.push, above) does not carry fk_id/variant_id —
+      // a pre-existing gap, preserved here exactly as before, not fixed as
+      // part of this refactor.
+      const { outMovements, totalCost: totalInputCost } = await consumeFIFO(
+        requirements.data.materials.map((m) => ({
+          sku: m.sku,
+          item_type: m.item_type,
+          item_name: m.item_name,
+          unit: m.unit,
+          qty: m.required,
+          fk_id: m.fk_id,
+          variant_id: m.variant_id,
+        })),
+        {
           transaction: t,
-        });
-
-        let remainingQty = material.required;
-        let materialCost = 0;
-
-        for (const batch of batches) {
-          if (remainingQty <= 0) break;
-
-          const qtyToRemove = Math.min(batch.qty, remainingQty);
-          materialCost += qtyToRemove * (batch.cost || 0);
-
-          // Create OUT movement
-          const outMovement = await Stock.create(
-            {
-              item_type: material.item_type,
-              fk_id: material.fk_id,
-              sku: material.sku,
-              variant_id: material.variant_id,
-              item_name: material.item_name,
-              batch_number: batchNumber,
-              qty: qtyToRemove,
-              unit: material.unit,
-              cost: batch.cost || 0,
-              date: today.toISOString().split('T')[0],
-              movement_type: 'OUT',
-              source: 'PRODUCTION',
-              description: `Used in daily production: ${productionRef}`,
-              status: 'ACTIVE',
-              createdBy: created_by,
-            },
-            { transaction: t }
-          );
-
-          outMovements.push(outMovement);
-          remainingQty -= qtyToRemove;
-
-          // Update batch qty
-          batch.qty -= qtyToRemove;
-          if (batch.qty <= 0) {
-            await batch.update({ status: 'INACTIVE' }, { transaction: t });
-          } else {
-            await batch.save({ transaction: t });
-          }
-        }
-
-        totalInputCost += materialCost;
-      }
+          batchNumber,
+          source: 'PRODUCTION',
+          buildDescription: () => `Used in daily production: ${productionRef}`,
+          createdBy: created_by,
+        },
+      );
 
       // Step 3: Add products (create IN movements)
-      const inMovements = [];
-
-      for (const product of requirements.data.products) {
-        const inMovement = await Stock.create(
-          {
-            item_type: product.item_type,
-            fk_id: product.fk_id,
-            sku: product.sku,
-            variant_id: product.variant_id,
-            item_name: product.item_name,
-            batch_number: batchNumber,
-            qty: product.qty,
-            unit: product.unit,
-            cost: product.cost || 0,
-            date: today.toISOString().split('T')[0],
-            movement_type: 'IN',
-            source: 'PRODUCTION',
-            description: `Produced in daily production: ${productionRef}`,
-            status: 'ACTIVE',
-            createdBy: created_by,
-          },
-          { transaction: t }
-        );
-
-        inMovements.push(inMovement);
-      }
+      const { inMovements } = await produceStock(requirements.data.products, {
+        transaction: t,
+        batchNumber,
+        source: 'PRODUCTION',
+        buildDescription: () => `Produced in daily production: ${productionRef}`,
+        createdBy: created_by,
+      });
 
       // Step 4: Create conversion records for each template in the plan
       const conversionRecords = [];
@@ -341,7 +285,7 @@ const ProductionRepo = {
           total_input_cost: totalInputCost / production_plan.length, // distribute cost
           notes: notes || `Daily production batch: ${productionRef}`,
           created_by,
-        });
+        }, { transaction: t });
 
         if (recordResult.success) {
           conversionRecords.push(recordResult.data);

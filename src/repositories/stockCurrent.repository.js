@@ -15,8 +15,10 @@ const StockCurrentRepo = {
             if (filters.variant_id) where.variant_id = filters.variant_id;
             const data = await StockCurrentValue.findAll({
                 where, raw: true, attributes: {
+                    // last_cost is intentionally INCLUDED: the UI shows a cost
+                    // column per item (KNOWN_ISSUES N1). Excluding it here meant
+                    // /current-stock rendered 0 for every row.
                     exclude: [
-                        'last_cost',
                         'createdAt',
                         'updatedAt'
                     ]

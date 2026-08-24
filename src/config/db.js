@@ -1,8 +1,12 @@
 import { Sequelize } from 'sequelize';
 import dotenv from 'dotenv';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-// Initialize dotenv
-dotenv.config();
+// Resolve .env relative to this file's location (back_ims/.env), not process.cwd(),
+// so it loads correctly regardless of how/where the process is launched from.
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
 // Query logging with performance timing
 const queryLogger = (query, timing) => {
@@ -47,6 +51,12 @@ if (process.env.DATABASE_URL) {
 } else {
     // Local database
     const { DB_NAME, DB_USER, DB_PASS, DB_HOST, DB_PORT } = process.env;
+    if (!DB_NAME || !DB_USER || !DB_PASS) {
+        throw new Error(
+            'Missing required DB_NAME/DB_USER/DB_PASS environment variables. ' +
+            'Check that back_ims/.env exists and is being loaded correctly.'
+        );
+    }
     console.log('🏠 Using local database');
     sequelize = new Sequelize(DB_NAME, DB_USER, DB_PASS, {
         host: DB_HOST || 'localhost',

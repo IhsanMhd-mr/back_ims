@@ -153,6 +153,15 @@ const StockController = {
             if (req.query.movement_type) filters.movement_type = req.query.movement_type; // 'in' or 'out'
             if (req.query.source) filters.source = req.query.source; // 'purchase', 'sales', 'adjustment', 'return', 'opening_stock'
             if (req.query.date) filters.date = req.query.date; // DATEONLY format: 2025-12-05
+            // KNOWN_ISSUES N6: pages/Stock.jsx has always sent these, and the
+            // controller never read them - the user set a filter and nothing
+            // happened, with no error. Only columns that actually exist on
+            // stock_records are accepted; there is no `price` column, so
+            // price_min/price_max remain unsupported by design.
+            if (req.query.batch_number) filters.batch_number = req.query.batch_number;
+            if (req.query.tags) filters.tags = req.query.tags;
+            if (req.query.cost_min) filters.cost_min = Number(req.query.cost_min);
+            if (req.query.cost_max) filters.cost_max = Number(req.query.cost_max);
 
             // Time period support: accept start/end ISO dates or year+month
             const startRaw = req.query.start || req.query.start_date || null;
