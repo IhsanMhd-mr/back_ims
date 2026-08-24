@@ -83,6 +83,15 @@ export const Stock = sequelize.define('Stock', {
         type: DataTypes.INTEGER,
         allowNull: true
     },
+    source_batch_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+        comment: 'For OUT rows created by FIFO consumption (conversion/production): the id ' +
+            'of the specific IN batch row this quantity was drawn from. Remaining quantity ' +
+            'for a batch is computed as batch.qty - SUM(OUT.qty WHERE source_batch_id = batch.id) ' +
+            '- the source batch row itself is never mutated. Null on rows not created this way ' +
+            '(including all historical rows before this column existed).'
+    },
     status: {
         type: DataTypes.STRING,
         allowNull: false,

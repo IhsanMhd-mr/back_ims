@@ -209,9 +209,12 @@ const ConversionRepo = {
   },
 
   /**
-   * Create conversion record (after successful stock movements)
+   * Create conversion record (after successful stock movements).
+   * Accepts an optional { transaction } so this write can participate in the
+   * caller's stock-movement transaction instead of being a separate,
+   * non-atomic commit — see stockMovement.service.js's header comment.
    */
-  createConversionRecord: async (conversionData) => {
+  createConversionRecord: async (conversionData, options = {}) => {
     try {
       const {
         conversion_ref,
@@ -241,7 +244,7 @@ const ConversionRepo = {
         notes,
         created_by,
         status: 'COMPLETED',
-      });
+      }, { transaction: options.transaction });
 
       return {
         success: true,
