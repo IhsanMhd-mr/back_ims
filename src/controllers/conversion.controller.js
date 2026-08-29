@@ -3,6 +3,7 @@ import StockRepo from '../repositories/stock.repository.js';
 import { Stock, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { Op } from 'sequelize';
 import { consumeFIFO, produceStock } from '../services/stockMovement.service.js';
+import { lockAndValidateProductMovements, resolveProductMovementReferences } from '../services/productInventory.service.js';
 
 /**
  * Conversion Controller
@@ -181,6 +182,20 @@ const ConversionController = {
         });
       }
 
+      // Product inputs compete with pending bill allocations; product outputs
+      // coordinate on the same mutex even though they increase owned stock.
+      const inventoryMovements = await resolveProductMovementReferences([
+        ...inputs.map((line, index) => ({ ...line, movement_type: 'OUT', __role: 'input', __index: index })),
+        ...outputs.map((line, index) => ({ ...line, movement_type: 'IN', __role: 'output', __index: index })),
+      ], t);
+      await lockAndValidateProductMovements(inventoryMovements, t);
+      const resolvedInputs = [...inputs];
+      const resolvedOutputs = [...outputs];
+      inventoryMovements.forEach((movement) => {
+        if (movement.__role === 'input') resolvedInputs[movement.__index] = { ...resolvedInputs[movement.__index], fk_id: movement.fk_id, variant_id: movement.variant_id, sku: movement.sku, item_name: movement.item_name };
+        if (movement.__role === 'output') resolvedOutputs[movement.__index] = { ...resolvedOutputs[movement.__index], fk_id: movement.fk_id, variant_id: movement.variant_id, sku: movement.sku, item_name: movement.item_name };
+      });
+
       // Generate a matching batch number for the entire conversion
       const today = new Date();
       const year = today.getFullYear();
@@ -193,7 +208,7 @@ const ConversionController = {
       const batchNumber = conversionRef; // Use conversion reference as batch number
       // Step 1: Validate stock availability for all inputs
       const stockValidation = [];
-      for (const input of inputs) {
+      for (const input of resolvedInputs) {
         const stock = await ConversionRepo.getStockBySku(input.sku, input.item_type);
         if (!stock.success || stock.available_qty < input.qty) {
           await t.rollback();
@@ -207,7 +222,7 @@ const ConversionController = {
 
       // Step 2: Create OUT movements for inputs (FIFO consume — shared with
       // Production's execute path, see stockMovement.service.js)
-      const { outMovements, totalCost: totalInputCost } = await consumeFIFO(inputs, {
+      const { outMovements, totalCost: totalInputCost } = await consumeFIFO(resolvedInputs, {
         transaction: t,
         batchNumber,
         source: 'PRODUCTION',
@@ -216,7 +231,7 @@ const ConversionController = {
       });
 
       // Step 3: Create IN movements for outputs
-      const { inMovements } = await produceStock(outputs, {
+      const { inMovements } = await produceStock(resolvedOutputs, {
         transaction: t,
         batchNumber,
         source: 'PRODUCTION',
@@ -230,14 +245,14 @@ const ConversionController = {
         conversion_ref: conversionRef,
         template_id,
         template_name,
-        inputs: inputs.map((i) => ({
+        inputs: resolvedInputs.map((i) => ({
           sku: i.sku,
           qty: i.qty,
           unit: i.unit,
           item_type: i.item_type,
           fk_id: i.fk_id,
         })),
-        outputs: outputs.map((o) => ({
+        outputs: resolvedOutputs.map((o) => ({
           sku: o.sku,
           qty: o.qty,
           unit: o.unit,

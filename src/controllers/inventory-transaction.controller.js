@@ -5,6 +5,7 @@ import { ProductRepo } from '../repositories/product.repository.js';
 import MaterialRepo from '../repositories/mat.repository.js';
 import sequelize from '../config/db.js';
 import { cache } from '../utils/cache.js';
+import { lockAndValidateProductMovements } from '../services/productInventory.service.js';
 
 // All GET responses that list/read inventory transactions are tagged with this
 // so approve/create/reject can invalidate them in one call instead of going
@@ -302,6 +303,8 @@ const InventoryTransactionController = {
       if (!stockEntries.length) {
         throw new Error('No valid stock movements generated');
       }
+
+      await lockAndValidateProductMovements(stockEntries, t);
 
       // ─────────────────────────────────────────────
       // 4. Persist stock

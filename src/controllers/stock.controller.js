@@ -2,16 +2,26 @@ import StockRepo from '../repositories/stock.repository.js';
 import { Stock, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { Op } from 'sequelize';
 import { ItemSale } from '../models/item-sale.model.js';
+import { lockAndValidateProductMovements } from '../services/productInventory.service.js';
 
 const StockController = {
     create: async (req, res) => {
+        const t = await Stock.sequelize.transaction();
         try {
             const payload = req.body || {};
-            const result = await StockRepo.createStockEntry(payload);
-            if (result.success) return res.status(201).json(result);
-            return res.status(400).json(result);
+            const entry = { ...payload, item_type: String(payload.item_type || 'PRODUCT').toUpperCase() };
+            if (entry.item_type === 'PRODUCT') {
+                entry.fk_id = Number(entry.fk_id || entry.product_id || 0);
+                if (!entry.fk_id) throw new Error('Product stock entry requires fk_id or product_id');
+                await lockAndValidateProductMovements([entry], t);
+            }
+            const created = await Stock.create(entry, { transaction: t });
+            await t.commit();
+            await refreshCurrentValueBulk([created]).catch((error) => console.error('Refresh error:', error));
+            return res.status(201).json({ success: true, data: created, message: 'Stock created successfully' });
         } catch (err) {
-            return res.status(500).json({ success: false, message: err.message });
+            if (!t.finished) await t.rollback();
+            return res.status(err.status || 500).json({ success: false, message: err.message, code: err.code, details: err.details });
         }
     },
 
@@ -123,6 +133,7 @@ const StockController = {
                     prepared.push(entry);
                 }
 
+                await lockAndValidateProductMovements(prepared, t);
                 const created = await Stock.bulkCreate(prepared, { transaction: t, returning: true });
                 await t.commit();
                 
@@ -419,14 +430,11 @@ const StockController = {
 
     // POST /stock/sell - record sale stock reductions
     sell: async (req, res) => {
-        try {
-            const payload = req.body || {};
-            const result = await StockRepo.sellProducts(payload);
-            if (result.success) return res.status(200).json(result);
-            return res.status(400).json(result);
-        } catch (err) {
-            return res.status(500).json({ success: false, message: err.message });
-        }
+        return res.status(409).json({
+            success: false,
+            code: 'DIRECT_SALE_STOCK_DISABLED',
+            message: 'Direct sales stock posting is disabled. Create a bill and approve it to record a sale.',
+        });
     },
 
     // POST /stock/milestone - create monthly snapshot (body: { year, month, createdBy })

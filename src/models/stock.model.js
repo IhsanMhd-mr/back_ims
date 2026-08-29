@@ -92,6 +92,21 @@ export const Stock = sequelize.define('Stock', {
             '- the source batch row itself is never mutated. Null on rows not created this way ' +
             '(including all historical rows before this column existed).'
     },
+    // Optional bill lineage.  Only the original finalized SALES/OUT movement
+    // uses sales_effect=ORIGINAL; future returns/reversals can reference the
+    // same bill line with another effect without violating idempotency.
+    bill_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    item_sale_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    sales_effect: {
+        type: DataTypes.STRING,
+        allowNull: true,
+    },
     status: {
         type: DataTypes.STRING,
         allowNull: false,

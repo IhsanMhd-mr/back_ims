@@ -12,7 +12,9 @@
     "migrate:drop-discount": "node db/run-drop-discount.js",
     "seed:bills": "node db/run-seed-bills.js",
     "migrate:performance": "node db/run-performance-migration.js",
-    "diagnose": "node db/diagnose-performance.js"
+    "diagnose": "node db/diagnose-performance.js",
+    "migrate:billing-lifecycle": "node src/scripts/add-billing-lifecycle-schema.js",
+    "verify:billing-lifecycle": "node src/scripts/verify-billing-lifecycle.js"
   },
   "keywords": [],
   "author": "",

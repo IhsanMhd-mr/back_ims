@@ -5,6 +5,7 @@ import { refreshCurrentValueBulk } from '../models/stock.model.js';
 import ConversionRepo from './conversion.repository.js';
 import { Op } from 'sequelize';
 import { consumeFIFO, produceStock } from '../services/stockMovement.service.js';
+import { lockAndValidateProductMovements, resolveProductMovementReferences } from '../services/productInventory.service.js';
 
 /**
  * Production Repository
@@ -217,6 +218,12 @@ const ProductionRepo = {
         .toUpperCase()}`;
       const batchNumber = productionRef;
 
+      const resolvedProductOutputs = await resolveProductMovementReferences(
+        requirements.data.products.map((line) => ({ ...line, movement_type: 'IN' })),
+        t,
+      );
+      await lockAndValidateProductMovements(resolvedProductOutputs, t);
+
       // Step 2: Deduct materials (create OUT movements) — FIFO consume,
       // shared with Conversion's execute path, see stockMovement.service.js.
       // NOTE: requirements.data.materials (built in calculateRequirements'
@@ -243,7 +250,7 @@ const ProductionRepo = {
       );
 
       // Step 3: Add products (create IN movements)
-      const { inMovements } = await produceStock(requirements.data.products, {
+      const { inMovements } = await produceStock(resolvedProductOutputs, {
         transaction: t,
         batchNumber,
         source: 'PRODUCTION',

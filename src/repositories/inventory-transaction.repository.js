@@ -16,9 +16,9 @@ const InventoryTransactionRepo = {
   },
 
   // Get transaction by ID
-  async getById(id) {
+  async getById(id, options = {}) {
     try {
-      const transaction = await InventoryTransactionHistory.findByPk(id);
+      const transaction = await InventoryTransactionHistory.findByPk(id, options);
       return transaction;
     } catch (error) {
       console.error('[InventoryTransactionRepo] GetById error:', error);
@@ -82,7 +82,7 @@ const InventoryTransactionRepo = {
   },
 
   // Update transaction status
-  async updateStatus(id, status, approverData = {}) {
+  async updateStatus(id, status, approverData = {}, options = {}) {
     try {
       const updates = { status };
       if (status === 'APPROVED') {
@@ -96,6 +96,7 @@ const InventoryTransactionRepo = {
       const transaction = await InventoryTransactionHistory.update(updates, {
         where: { id },
         returning: true,
+        ...options,
       });
       return transaction;
     } catch (error) {
