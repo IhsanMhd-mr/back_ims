@@ -231,9 +231,9 @@ const BillLifecycleService = {
       const uncoveredAllocations = [...balances.values()].filter((balance) => balance.owned < balance.reserved);
       if (uncoveredAllocations.length) {
         throw new LifecycleError(
-          'Insufficient available stock: inventory changed after this bill was created',
+          'Inventory allocation integrity violation: active allocations exceed owned stock',
           409,
-          'INSUFFICIENT_AVAILABLE_STOCK',
+          'INVENTORY_INTEGRITY_ERROR',
           uncoveredAllocations,
         );
       }
