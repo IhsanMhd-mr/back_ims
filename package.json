@@ -14,6 +14,7 @@
     "migrate:performance": "node db/run-performance-migration.js",
     "diagnose": "node db/diagnose-performance.js",
     "migrate:billing-lifecycle": "node src/scripts/add-billing-lifecycle-schema.js",
+    "migrate:current-inventory": "node src/scripts/add-current-inventory-index.js",
     "verify:billing-lifecycle": "node src/scripts/verify-billing-lifecycle.js"
   },
   "keywords": [],

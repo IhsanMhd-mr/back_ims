@@ -32,9 +32,6 @@ export const getProductInventoryBalances = async (productIds, transaction) => {
   reservedRows.forEach((row) => { balances.get(Number(row.fk_id)).reserved = Number(row.reserved || 0); });
   for (const value of balances.values()) {
     value.available = value.owned - value.reserved;
-    if (value.owned < 0 || value.reserved < 0 || value.reserved > value.owned) {
-      throw new ProductInventoryError(`Inventory integrity violation for PRODUCT:${value.product_id}`, 409, 'INVENTORY_INTEGRITY_VIOLATION', value);
-    }
   }
   return balances;
 };

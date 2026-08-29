@@ -63,13 +63,18 @@ function requirementsFromLines(lines) {
   return requirements;
 }
 
-function assertAvailability(requirements, balances) {
+function assertAvailability(requirements, balances, lines = []) {
   const shortages = [];
   for (const [productId, requested] of requirements) {
     const balance = balances.get(productId);
     if (!balance || balance.available < requested) {
+      const line = lines.find((candidate) => Number(candidate.product_id) === Number(productId));
       shortages.push({
         product_id: productId,
+        product_name: line?.product_name || null,
+        sku: line?.sku || null,
+        variant_id: line?.variant_id || null,
+        unit_price: line?.unit_price ?? null,
         requested,
         owned: balance?.owned || 0,
         reserved: balance?.reserved || 0,
@@ -170,7 +175,7 @@ const BillLifecycleService = {
       const replayAfterLock = await findIdempotentResult(idempotencyKey, fingerprint, transaction);
       if (replayAfterLock) return { bill: replayAfterLock, replayed: true };
       const balances = await getInventoryBalances([...requirements.keys()], transaction);
-      assertAvailability(requirements, balances);
+      assertAvailability(requirements, balances, lines);
 
       const totals = billTotals(lines, body.discount_percent);
       const bill = await Bill.create({
@@ -222,7 +227,16 @@ const BillLifecycleService = {
       }
       const productIds = [...new Set(allocations.map((allocation) => allocation.fk_id))];
       await lockProducts(productIds, transaction);
-      await getInventoryBalances(productIds, transaction); // validates global owned/reserved invariant
+      const balances = await getInventoryBalances(productIds, transaction);
+      const uncoveredAllocations = [...balances.values()].filter((balance) => balance.owned < balance.reserved);
+      if (uncoveredAllocations.length) {
+        throw new LifecycleError(
+          'Insufficient available stock: inventory changed after this bill was created',
+          409,
+          'INSUFFICIENT_AVAILABLE_STOCK',
+          uncoveredAllocations,
+        );
+      }
 
       const movements = await Stock.bulkCreate(items.map((item) => ({
         item_type: INVENTORY_TYPE,
@@ -342,7 +356,6 @@ const BillLifecycleService = {
       const productIds = [...new Set(allocations.map((allocation) => allocation.fk_id))];
       if (productIds.length) {
         await lockProducts(productIds, transaction);
-        await getInventoryBalances(productIds, transaction);
         await BillAllocation.update({ status: 'RELEASED', released_at: new Date(), updated_by: userId }, { where: { id: allocations.map((allocation) => allocation.id) }, transaction });
       }
       await bill.update({ status: targetStatus, updated_by: userId }, { transaction });
