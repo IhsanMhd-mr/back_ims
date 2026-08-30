@@ -41,6 +41,34 @@ const CurrentInventoryController = {
       return res.status(200).json({ success: true, data: { items: data } });
     } catch (error) { return failure(res, error); }
   },
+
+  async getSourceBatches(req, res) {
+    try {
+      res.locals.noCache = true;
+      const data = await CurrentInventoryService.getSourceBatches({
+        itemType: req.query.itemType,
+        fkId: req.query.fkId,
+      });
+      return res.status(200).json({ success: true, data: { items: data } });
+    } catch (error) { return failure(res, error); }
+  },
+
+  async lookupMaterials(req, res) {
+    try {
+      res.locals.noCache = true;
+      const materialIds = String(req.query.materialIds || '').split(',').map(Number);
+      const data = await CurrentInventoryService.getCurrentMaterialInventoryByIds(materialIds);
+      return res.status(200).json({ success: true, data: { items: data } });
+    } catch (error) { return failure(res, error); }
+  },
+
+  async getMaterialSkuGroups(req, res) {
+    try {
+      res.locals.noCache = true;
+      const data = await CurrentInventoryService.getMaterialSkuAvailabilityGroups(req.query || {});
+      return res.status(200).json({ success: true, data: { items: data } });
+    } catch (error) { return failure(res, error); }
+  },
 };
 
 export default CurrentInventoryController;

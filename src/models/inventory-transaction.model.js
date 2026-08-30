@@ -14,6 +14,12 @@ export const InventoryTransactionHistory = sequelize.define(
       allowNull: false,
       unique: true,
     },
+    idempotency_key: {
+      type: DataTypes.STRING,
+      allowNull: true,
+      unique: true,
+      comment: 'Client retry key for exactly-once DRAFT creation',
+    },
     transaction_type: {
       type: DataTypes.STRING,
       allowNull: false,
@@ -103,6 +109,8 @@ export const InventoryTransactionHistory = sequelize.define(
       allowNull: true,
       comment: 'Remarks when approving or rejecting',
     },
+    approved_at: { type: DataTypes.DATE, allowNull: true },
+    rejected_at: { type: DataTypes.DATE, allowNull: true },
   },
   {
     tableName: 'inventory_transaction_history',

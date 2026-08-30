@@ -5,7 +5,10 @@ import { ProductRepo } from '../repositories/product.repository.js';
 import MaterialRepo from '../repositories/mat.repository.js';
 import sequelize from '../config/db.js';
 import { cache } from '../utils/cache.js';
-import { lockAndValidateProductMovements } from '../services/productInventory.service.js';
+import { lockAndValidateInventoryMovements, lockAndValidateSourceBatches, getInventoryBalanceSnapshots, ProductInventoryError } from '../services/productInventory.service.js';
+import InventoryTransactionLine from '../models/inventory-transaction-line.model.js';
+import { normalizeInventoryTransactionLines, InventoryTransactionLineError } from '../services/inventoryTransactionLine.service.js';
+import { Stock } from '../models/stock.model.js';
 
 // All GET responses that list/read inventory transactions are tagged with this
 // so approve/create/reject can invalidate them in one call instead of going
@@ -13,11 +16,28 @@ import { lockAndValidateProductMovements } from '../services/productInventory.se
 // cacheMiddleware never had its writes paired with an invalidation).
 const CACHE_TAG = 'inventory-transactions';
 
+const getTransactionStockRecords = async (transaction) => {
+  const linked = await Stock.findAll({
+    where: { inventory_transaction_id: transaction.id },
+    order: [['id', 'ASC']],
+  });
+  // Legacy documents have no durable lineage column. Retain their historical
+  // batch-number lookup only as a backwards-compatible fallback.
+  return linked.length
+    ? linked
+    : Stock.findAll({ where: { batch_number: transaction.transaction_number }, order: [['id', 'ASC']] });
+};
+
+const statusFilter = (value) => ['DRAFT', 'APPROVED', 'REJECTED'].includes(String(value || '').toUpperCase())
+  ? String(value).toUpperCase()
+  : undefined;
+
 const InventoryTransactionController = {
   // Create a new inventory transaction (DRAFT status)
   // Body: { transaction_type, transaction_date, vendor_id, customer_id, lines[], remarks, reason, created_by }
   create: async (req, res) => {
-    const t = await sequelize.transaction();
+    let t;
+    let idempotencyKey;
     try {
       const {
         transaction_type,
@@ -55,9 +75,54 @@ const InventoryTransactionController = {
         });
       }
 
-      // Create transaction
+      idempotencyKey = String(req.get('Idempotency-Key') || req.body.idempotency_key || '').trim() || null;
+      t = await sequelize.transaction();
+      if (idempotencyKey) {
+        const existing = await InventoryTransactionHistory.findOne({
+          where: { idempotency_key: idempotencyKey },
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        if (existing) {
+          await t.commit();
+          return res.status(200).json({
+            success: true,
+            message: 'Inventory transaction already created for this request',
+            data: existing,
+            idempotent: true,
+          });
+        }
+      }
+      const normalizedLines = await normalizeInventoryTransactionLines(lines, t);
+      if (transaction_type === 'ADJUSTMENT') {
+        const snapshots = await getInventoryBalanceSnapshots(
+          normalizedLines.map((line) => line.source),
+          t,
+        );
+        normalizedLines.forEach((line) => {
+          const snapshot = snapshots.get(`${line.record.item_type}:${line.record.fk_id}`);
+          const countedQuantity = Number(line.source.adjusted_qty);
+          if (!Number.isFinite(countedQuantity) || countedQuantity < 0) {
+            throw new InventoryTransactionLineError(`Actual count must be zero or greater at line ${line.record.line_number}`);
+          }
+          line.source.current_qty = snapshot.owned;
+          line.source.owned_snapshot = snapshot.owned;
+          line.source.reserved_snapshot = snapshot.reserved;
+          line.source.adjusted_qty = countedQuantity;
+          line.record.system_owned_snapshot = snapshot.owned;
+          line.record.reserved_snapshot = snapshot.reserved;
+          line.record.counted_quantity = countedQuantity;
+          line.record.counted_at = new Date();
+          line.record.line_data = { ...line.source };
+        });
+      }
+      const canonicalLines = normalizedLines.map((line) => line.source);
+
+      // Create transaction plus normalized lines atomically. The legacy JSON
+      // snapshot remains readable until every reader has migrated.
       const transactionData = {
         transaction_number: transaction_number || `${transaction_type}-${Date.now()}`,
+        idempotency_key: idempotencyKey,
         transaction_type,
         transaction_date: transaction_date || new Date(),
         status: 'DRAFT',
@@ -67,12 +132,16 @@ const InventoryTransactionController = {
         customer_name,
         remarks,
         reason,
-        transaction_lines: lines,
-        total_items: lines.length,
+        transaction_lines: canonicalLines,
+        total_items: canonicalLines.length,
         created_by,
       };
 
-      const newTransaction = await InventoryTransactionRepo.create(transactionData);
+      const newTransaction = await InventoryTransactionRepo.create(transactionData, { transaction: t });
+      await InventoryTransactionLine.bulkCreate(
+        normalizedLines.map((line) => ({ ...line.record, inventory_transaction_id: newTransaction.id })),
+        { transaction: t, validate: true },
+      );
 
       await t.commit();
       await cache.invalidateTag(CACHE_TAG);
@@ -82,11 +151,22 @@ const InventoryTransactionController = {
         data: newTransaction,
       });
     } catch (error) {
-      await t.rollback();
+      if (t && !t.finished) await t.rollback();
+      // Concurrent retries may both pass the first lookup. The unique index is
+      // the final arbiter; return the already-created document rather than a
+      // duplicate or a misleading server error.
+      if (idempotencyKey && error?.name === 'SequelizeUniqueConstraintError') {
+        const existing = await InventoryTransactionHistory.findOne({ where: { idempotency_key: idempotencyKey } });
+        if (existing) {
+          return res.status(200).json({ success: true, message: 'Inventory transaction already created for this request', data: existing, idempotent: true });
+        }
+      }
       console.error('[InventoryTransactionController] Create error:', error);
-      return res.status(500).json({
+      return res.status(error.status || (error instanceof InventoryTransactionLineError ? 400 : 500)).json({
         success: false,
         message: error.message || 'Failed to create transaction',
+        code: error.code,
+        details: error.details,
       });
     }
   },
@@ -196,9 +276,23 @@ const InventoryTransactionController = {
         });
       }
 
-      const lines = Array.isArray(transaction.transaction_lines)
-        ? transaction.transaction_lines
-        : [];
+      const persistedLines = await InventoryTransactionLine.findAll({
+        where: { inventory_transaction_id: transaction.id },
+        order: [['line_number', 'ASC']],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      // Existing documents created before normalized lines continue to approve
+      // through their immutable JSON snapshot. New documents always use the
+      // normalized line identity and gain ledger lineage below.
+      const lines = persistedLines.length
+        ? persistedLines.map((line) => ({
+          ...line.line_data,
+          _lineId: line.id,
+          _ownedSnapshot: line.system_owned_snapshot,
+          _reservedSnapshot: line.reserved_snapshot,
+        }))
+        : (Array.isArray(transaction.transaction_lines) ? transaction.transaction_lines : []);
 
       if (lines.length === 0) {
         await t.rollback();
@@ -215,7 +309,7 @@ const InventoryTransactionController = {
         GRN: { source: 'PURCHASE', movement: 'IN' },
         CUSTOMER_RETURN: { source: 'CUSTOMER_RETURN', movement: 'IN' },
         VENDOR_RETURN: { source: 'VENDOR_RETURN', movement: 'OUT' },
-        WASTAGE: { source: 'ADJUSTMENT', movement: 'OUT' },
+        WASTAGE: { source: 'WASTAGE', movement: 'OUT' },
         ADJUSTMENT: { source: 'ADJUSTMENT', movement: null },
       };
 
@@ -239,8 +333,10 @@ const InventoryTransactionController = {
 
         // Fallback: look up by code if ID is missing
         if (!productId && line.product_code) {
-          // Determine if it's a product or material based on code prefix or line.type
-          const isProduct = !line.product_code.startsWith('MAT');
+          // `type` is the canonical identity chosen by the shared picker.
+          // SKU prefixes are display data and cannot safely distinguish a
+          // material from a product.
+          const isProduct = String(line.type || 'PRODUCT').toUpperCase() !== 'MATERIAL';
           
           if (isProduct) {
             // Try product lookup
@@ -294,28 +390,68 @@ const InventoryTransactionController = {
           unit: line.unit,
           movement_type: movement,
           source: config.source,
+          source_batch_id: Number(line.source_batch_id) || null,
+          inventory_transaction_id: transaction.id,
+          inventory_transaction_line_id: line._lineId || null,
           approver_id: approved_by,
           status: 'ACTIVE',
           createdBy: transaction.created_by,
         });
       }
 
-      if (!stockEntries.length) {
+      if (!stockEntries.length && transaction.transaction_type !== 'ADJUSTMENT') {
         throw new Error('No valid stock movements generated');
       }
 
-      await lockAndValidateProductMovements(stockEntries, t);
+      // A no-variance physical count still has to lock and compare the exact
+      // identities before it can be marked APPROVED, but writes no meaningless
+      // zero-quantity ledger row.
+      const validationEntries = stockEntries.length ? stockEntries : lines.map((line) => ({
+        item_type: line.type || 'PRODUCT',
+        fk_id: Number(line.fk_id || line.product_id),
+        qty: 0,
+        movement_type: 'IN',
+      }));
+      const lockedBalances = await lockAndValidateInventoryMovements(validationEntries, t);
+      const sourceBatches = await lockAndValidateSourceBatches(stockEntries, t);
+      stockEntries.forEach((entry) => {
+        if (entry.source_batch_id) entry.cost = Number(sourceBatches.get(entry.source_batch_id)?.cost || entry.cost || 0);
+      });
+      if (transaction.transaction_type === 'ADJUSTMENT' && persistedLines.length) {
+        const staleLines = lines.flatMap((line, index) => {
+          const balance = lockedBalances.get(`${String(line.type || 'PRODUCT').toUpperCase()}:${Number(line.fk_id || line.product_id)}`);
+          const ownedSnapshot = Number(line._ownedSnapshot);
+          const reservedSnapshot = Number(line._reservedSnapshot);
+          if (!balance || balance.owned !== ownedSnapshot || balance.reserved !== reservedSnapshot) {
+            return [{
+              line: index + 1,
+              item_type: line.type || 'PRODUCT',
+              fk_id: Number(line.fk_id || line.product_id),
+              counted_owned: ownedSnapshot,
+              current_owned: balance?.owned ?? 0,
+              counted_reserved: reservedSnapshot,
+              current_reserved: balance?.reserved ?? 0,
+            }];
+          }
+          return [];
+        });
+        if (staleLines.length) {
+          throw new ProductInventoryError('Stock changed after the physical count. Recount the affected item(s) before approval.', 409, 'ADJUSTMENT_SNAPSHOT_STALE', staleLines);
+        }
+      }
 
       // ─────────────────────────────────────────────
       // 4. Persist stock
       // ─────────────────────────────────────────────
-      const stockResult = await StockRepo.bulkCreateStockEntries(
-        stockEntries,
-        { transaction: t }
-      );
+      if (stockEntries.length) {
+        const stockResult = await StockRepo.bulkCreateStockEntries(
+          stockEntries,
+          { transaction: t }
+        );
 
-      if (!stockResult?.success) {
-        throw new Error(stockResult?.message || 'Stock creation failed');
+        if (!stockResult?.success) {
+          throw new Error(stockResult?.message || 'Stock creation failed');
+        }
       }
 
       // ─────────────────────────────────────────────
@@ -344,24 +480,31 @@ const InventoryTransactionController = {
       });
 
     } catch (error) {
-      await t.rollback();
+      if (!t.finished) await t.rollback();
       console.error('[InventoryTransactionController] Approve error:', error);
 
-      return res.status(500).json({
+      return res.status(error.status || 500).json({
         success: false,
         message: error.message || 'Failed to approve transaction',
+        code: error.code,
+        details: error.details,
       });
     }
   },
 
   // Reject transaction
   reject: async (req, res) => {
+    const t = await sequelize.transaction();
     try {
       const { id } = req.params;
       const { rejected_by, approval_remarks } = req.body;
 
-      const transaction = await InventoryTransactionRepo.getById(id);
+      const transaction = await InventoryTransactionRepo.getById(id, {
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
       if (!transaction) {
+        await t.rollback();
         return res.status(404).json({
           success: false,
           message: 'Transaction not found',
@@ -369,6 +512,7 @@ const InventoryTransactionController = {
       }
 
       if (transaction.status !== 'DRAFT') {
+        await t.rollback();
         return res.status(400).json({
           success: false,
           message: `Cannot reject transaction with status: ${transaction.status}`,
@@ -379,7 +523,8 @@ const InventoryTransactionController = {
       await InventoryTransactionRepo.updateStatus(id, 'REJECTED', {
         user_id: rejected_by,
         remarks: approval_remarks,
-      });
+      }, { transaction: t });
+      await t.commit();
       await cache.invalidateTag(CACHE_TAG);
 
       return res.status(200).json({
@@ -388,10 +533,13 @@ const InventoryTransactionController = {
         data: { transaction_id: id },
       });
     } catch (error) {
+      if (!t.finished) await t.rollback();
       console.error('[InventoryTransactionController] Reject error:', error);
       return res.status(500).json({
         success: false,
         message: error.message || 'Failed to reject transaction',
+        code: error.code,
+        details: error.details,
       });
     }
   },
@@ -410,10 +558,7 @@ const InventoryTransactionController = {
         });
       }
 
-      // Get stock records linked to this transaction (by transaction_number)
-      const stockRecords = await StockRepo.find({
-        batch_number: transaction.transaction_number
-      });
+      const stockRecords = await getTransactionStockRecords(transaction);
 
       // Build approval history
       const approvalHistory = [];
@@ -434,7 +579,7 @@ const InventoryTransactionController = {
         approvalHistory.push({
           action: 'APPROVED',
           user_id: transaction.approved_by,
-          action_date: transaction.updatedAt,
+          action_date: transaction.approved_at || transaction.updatedAt,
           remarks: transaction.approval_remarks || 'Transaction approved',
           status: 'APPROVED',
           stock_records_count: stockRecords?.length || 0,
@@ -446,7 +591,7 @@ const InventoryTransactionController = {
         approvalHistory.push({
           action: 'REJECTED',
           user_id: transaction.rejected_by,
-          action_date: transaction.updatedAt,
+          action_date: transaction.rejected_at || transaction.updatedAt,
           remarks: transaction.approval_remarks || 'Transaction rejected',
           status: 'REJECTED',
         });
@@ -484,10 +629,7 @@ const InventoryTransactionController = {
         });
       }
 
-      // Get stock records linked to this transaction
-      const stockRecords = await StockRepo.find({
-        batch_number: transaction.transaction_number
-      });
+      const stockRecords = await getTransactionStockRecords(transaction);
 
       // Build extensive approval history
       const approvalDetails = [];
@@ -510,7 +652,7 @@ const InventoryTransactionController = {
         approvalDetails.push({
           action: 'APPROVED',
           user_id: transaction.approved_by,
-          timestamp: transaction.updatedAt,
+          timestamp: transaction.approved_at || transaction.updatedAt,
           status: 'APPROVED',
           remarks: transaction.approval_remarks,
           stock_records_created: stockRecords?.length || 0,
@@ -523,7 +665,7 @@ const InventoryTransactionController = {
         approvalDetails.push({
           action: 'REJECTED',
           user_id: transaction.rejected_by,
-          timestamp: transaction.updatedAt,
+          timestamp: transaction.rejected_at || transaction.updatedAt,
           status: 'REJECTED',
           remarks: transaction.approval_remarks,
         });
@@ -564,7 +706,7 @@ const InventoryTransactionController = {
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'GRN',
-        status: 'DRAFT',
+        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
         ...(created_by && { created_by }),
       });
 
@@ -588,7 +730,7 @@ const InventoryTransactionController = {
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'CUSTOMER_RETURN',
-        status: 'DRAFT',
+        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
         ...(created_by && { created_by }),
       });
 
@@ -612,7 +754,7 @@ const InventoryTransactionController = {
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'VENDOR_RETURN',
-        status: 'DRAFT',
+        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
         ...(created_by && { created_by }),
       });
 
@@ -636,7 +778,7 @@ const InventoryTransactionController = {
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'WASTAGE',
-        status: 'DRAFT',
+        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
         ...(created_by && { created_by }),
       });
 
@@ -660,7 +802,7 @@ const InventoryTransactionController = {
       const { created_by } = req.query;
       const transactions = await InventoryTransactionRepo.getAll({
         transaction_type: 'ADJUSTMENT',
-        status: 'DRAFT',
+        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
         ...(created_by && { created_by }),
       });
 

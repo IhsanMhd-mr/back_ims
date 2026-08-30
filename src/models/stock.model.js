@@ -75,7 +75,7 @@ export const Stock = sequelize.define('Stock', {
         allowNull: false,
         defaultValue: 'ADJUSTMENT',
         validate: {
-            isIn: [['PURCHASE','PRODUCTION', 'SALES', 'ADJUSTMENT', 'RETURN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'OPENING_STOCK', 'CONVERSION']]
+            isIn: [['PURCHASE','PRODUCTION', 'SALES', 'ADJUSTMENT', 'WASTAGE', 'RETURN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'OPENING_STOCK', 'CONVERSION']]
         },
         comment: 'Identifies the source/reason for the stock movement'
     },
@@ -104,9 +104,11 @@ export const Stock = sequelize.define('Stock', {
         allowNull: true,
     },
     sales_effect: {
-        type: DataTypes.STRING,
-        allowNull: true,
+      type: DataTypes.STRING,
+      allowNull: true,
     },
+    inventory_transaction_id: { type: DataTypes.INTEGER, allowNull: true },
+    inventory_transaction_line_id: { type: DataTypes.INTEGER, allowNull: true },
     status: {
         type: DataTypes.STRING,
         allowNull: false,

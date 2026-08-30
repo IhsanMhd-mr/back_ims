@@ -4,10 +4,10 @@ import sequelize from '../config/db.js';
 
 const InventoryTransactionRepo = {
   // Create a new inventory transaction (DRAFT status)
-  async create(data) {
+  async create(data, options = {}) {
     try {
       console.log('[InventoryTransactionRepo] ---------->>> :', data);
-      const transaction = await InventoryTransactionHistory.create(data);
+      const transaction = await InventoryTransactionHistory.create(data, options);
       return transaction;
     } catch (error) {
       console.error('[InventoryTransactionRepo] Create error:', error);
@@ -88,9 +88,11 @@ const InventoryTransactionRepo = {
       if (status === 'APPROVED') {
         updates.approved_by = approverData.user_id;
         updates.approval_remarks = approverData.remarks;
+        updates.approved_at = new Date();
       } else if (status === 'REJECTED') {
         updates.rejected_by = approverData.user_id;
         updates.approval_remarks = approverData.remarks;
+        updates.rejected_at = new Date();
       }
 
       const transaction = await InventoryTransactionHistory.update(updates, {
@@ -106,11 +108,12 @@ const InventoryTransactionRepo = {
   },
 
   // Update transaction
-  async update(id, data) {
+  async update(id, data, options = {}) {
     try {
       const transaction = await InventoryTransactionHistory.update(data, {
         where: { id },
         returning: true,
+        ...options,
       });
       return transaction;
     } catch (error) {
