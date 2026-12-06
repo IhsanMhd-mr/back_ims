@@ -2,125 +2,119 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
+import { authMiddleware, requireMinRole, ROLES } from '../middlewares/auth.middleware.js';
 
 const printTemplateRouter = express.Router();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Correct path using __dirname (this file's directory)
-// backend/src/routes -> ../../../ -> project root -> frontend/src/templates/printTemplates.json
-const PRINT_TEMPLATES_PATH = path.join(__dirname, '../../../frontend/src/templates/printTemplates.json');
+// Hosted-safe storage path inside back_ims/data, with read fallback to frontend-2 bundled defaults
+const RUNTIME_TEMPLATES_PATH = path.resolve(__dirname, '../../data/printTemplates.json');
+const BUNDLED_TEMPLATES_PATH = path.resolve(__dirname, '../../../frontend-2/src/templates/printTemplates.json');
 
-// Get current print templates
+const ALLOWED_TEMPLATE_TYPES = new Set(['color', 'simple']);
+
+const DEFAULT_PRINT_TEMPLATES = {
+  templates: {
+    color: {
+      id: 'color',
+      name: 'Color Invoice',
+      description: 'Formatted invoice template',
+      type: 'color',
+      defaultFields: {},
+    },
+    simple: {
+      id: 'simple',
+      name: 'Simple Receipt',
+      description: 'Compact thermal/plain receipt template',
+      type: 'simple',
+      defaultFields: {},
+    },
+  },
+  documentTypes: {
+    bill: { name: 'Bill', fieldsList: [] },
+    grn: { name: 'GRN - Goods Receipt Note', fieldsList: [] },
+    wastage: { name: 'Wastage', fieldsList: [] },
+    return: { name: 'Return', fieldsList: [] },
+  },
+};
+
+async function readTemplatesSafe() {
+  for (const candidate of [RUNTIME_TEMPLATES_PATH, BUNDLED_TEMPLATES_PATH]) {
+    try {
+      const raw = await fs.readFile(candidate, 'utf-8');
+      return JSON.parse(raw);
+    } catch {
+      // Try next candidate
+    }
+  }
+  return structuredClone(DEFAULT_PRINT_TEMPLATES);
+}
+
+async function writeTemplatesSafe(payload) {
+  await fs.mkdir(path.dirname(RUNTIME_TEMPLATES_PATH), { recursive: true });
+  await fs.writeFile(RUNTIME_TEMPLATES_PATH, JSON.stringify(payload, null, 2), 'utf-8');
+}
+
+printTemplateRouter.use(authMiddleware);
+
 printTemplateRouter.get('/templates', async (req, res) => {
   try {
-    const data = await fs.readFile(PRINT_TEMPLATES_PATH, 'utf-8');
-    const templates = JSON.parse(data);
-    res.json({ success: true, data: templates });
-  } catch (error) {
-    console.error('Failed to read print templates:', error.message);
-    res.status(500).json({ success: false, error: 'Failed to read print templates', details: error.message });
+    const templates = await readTemplatesSafe();
+    return res.json({ success: true, data: templates });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to read print templates' });
   }
 });
 
-// Save/Update print templates
-printTemplateRouter.post('/templates/save', async (req, res) => {
+printTemplateRouter.post('/templates/save', requireMinRole(ROLES.ADMIN), async (req, res) => {
   try {
-    const { templates, documentTypes } = req.body;
-
-    if (!templates || !documentTypes) {
-      return res.status(400).json({ success: false, error: 'Missing templates or documentTypes' });
+    const { templates, documentTypes } = req.body || {};
+    if (!templates || typeof templates !== 'object' || !documentTypes || typeof documentTypes !== 'object') {
+      return res.status(400).json({ success: false, message: 'Missing valid templates or documentTypes object' });
     }
 
-    // Read current file to merge
-    let currentData = {};
-    try {
-      const existingData = await fs.readFile(PRINT_TEMPLATES_PATH, 'utf-8');
-      currentData = JSON.parse(existingData);
-    } catch (e) {
-      console.warn('Existing file not found, creating new');
-    }
-
-    // Merge with existing data
+    const currentData = await readTemplatesSafe();
     const updatedData = {
       ...currentData,
       templates,
-      documentTypes
+      documentTypes,
     };
 
-    // Write updated data back to file
-    await fs.writeFile(PRINT_TEMPLATES_PATH, JSON.stringify(updatedData, null, 2), 'utf-8');
-
-    res.json({ success: true, message: 'Print templates saved successfully', data: updatedData });
-  } catch (error) {
-    console.error('Failed to save print templates:', error.message);
-    res.status(500).json({ success: false, error: 'Failed to save print templates', details: error.message });
+    await writeTemplatesSafe(updatedData);
+    return res.json({ success: true, message: 'Print templates saved successfully', data: updatedData });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to save print templates' });
   }
 });
 
-// Save specific template field visibility
-printTemplateRouter.post('/templates/:templateType/save-fields', async (req, res) => {
+printTemplateRouter.post('/templates/:templateType/save-fields', requireMinRole(ROLES.ADMIN), async (req, res) => {
   try {
-    const { templateType } = req.params;
-    const { fieldVisibility } = req.body;
+    const templateType = String(req.params.templateType || '').trim().toLowerCase();
+    const { fieldVisibility } = req.body || {};
 
-    console.log(`Saving fields for template: ${templateType}`);
-
-    if (!fieldVisibility) {
-      return res.status(400).json({ success: false, error: 'Missing fieldVisibility' });
+    if (!ALLOWED_TEMPLATE_TYPES.has(templateType)) {
+      return res.status(400).json({ success: false, message: 'Invalid template type' });
+    }
+    if (!fieldVisibility || typeof fieldVisibility !== 'object') {
+      return res.status(400).json({ success: false, message: 'Missing valid fieldVisibility object' });
     }
 
-    // Read current file or create it
-    let templates;
-    try {
-      const data = await fs.readFile(PRINT_TEMPLATES_PATH, 'utf-8');
-      templates = JSON.parse(data);
-    } catch (e) {
-      // File doesn't exist, create default structure
-      console.log('Creating new printTemplates.json file');
-      templates = {
-        templates: {
-          color: {
-            id: 'color',
-            name: 'Color Invoice',
-            icon: '🎨',
-            description: 'Colorful invoice template with formatted layout',
-            type: 'color',
-            defaultFields: fieldVisibility
-          },
-          simple: {
-            id: 'simple',
-            name: 'Simple Receipt',
-            icon: '📄',
-            description: 'Plain text receipt template for basic printing',
-            type: 'simple',
-            defaultFields: {}
-          }
-        },
-        documentTypes: {
-          bill: { name: 'Bill', icon: '📋', fieldsList: [] },
-          grn: { name: 'GRN - Goods Receipt Note', icon: '📦', fieldsList: [] },
-          wastage: { name: 'Wastage', icon: '♻️', fieldsList: [] },
-          return: { name: 'Return', icon: '↩️', fieldsList: [] }
-        }
-      };
+    const templates = await readTemplatesSafe();
+    if (!templates.templates || !Object.prototype.hasOwnProperty.call(templates.templates, templateType)) {
+      return res.status(404).json({ success: false, message: `Template ${templateType} not found` });
     }
 
-    // Update the template's default fields
-    if (templates.templates && templates.templates[templateType]) {
-      templates.templates[templateType].defaultFields = fieldVisibility;
-      
-      // Write back to file
-      await fs.writeFile(PRINT_TEMPLATES_PATH, JSON.stringify(templates, null, 2), 'utf-8');
-      
-      console.log(`Successfully saved fields for ${templateType}`);
-      res.json({ success: true, message: 'Template fields saved successfully', data: templates.templates[templateType] });
-    } else {
-      res.status(400).json({ success: false, error: `Template ${templateType} not found` });
-    }
-  } catch (error) {
-    console.error('Failed to save template fields:', error.message);
-    res.status(500).json({ success: false, error: 'Failed to save template fields', details: error.message });
+    templates.templates[templateType].defaultFields = fieldVisibility;
+    await writeTemplatesSafe(templates);
+
+    return res.json({
+      success: true,
+      message: 'Template fields saved successfully',
+      data: templates.templates[templateType],
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: 'Failed to save template fields' });
   }
 });
 

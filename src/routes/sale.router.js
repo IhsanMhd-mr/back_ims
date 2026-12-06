@@ -1,9 +1,10 @@
 import express from 'express';
-import SaleController from '../controllers/sale.controller.js';
 import BillController from '../controllers/bill.controller.js';
-
+import { authMiddleware, requireMinRole, ROLES } from '../middlewares/auth.middleware.js';
 
 const router = express.Router();
+
+router.use(authMiddleware);
 
 router.post('/add', BillController.create);
 router.get('/getAll', BillController.getAll);
@@ -12,6 +13,6 @@ router.post('/:id/approve', BillController.approve);
 router.post('/:id/cancel', BillController.cancel);
 router.post('/:id/reject', BillController.reject);
 router.put('/put/:id', BillController.update);
-router.delete('/admin_delete/:id', BillController.delete);
+router.delete('/admin_delete/:id', requireMinRole(ROLES.ADMIN), BillController.delete);
 
 export default router;

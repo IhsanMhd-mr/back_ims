@@ -1,49 +1,70 @@
+import crypto from 'node:crypto';
 import { cache, DEFAULT_CACHE_TTL } from '../utils/cache.js';
 
-// Caching middleware for GET requests
-// - Caches successful JSON responses (res.json) for GET requests only
-// - Key: req.originalUrl (includes path + query)
-// - TTL: DEFAULT_CACHE_TTL seconds (can be overridden when setting manually)
+const NON_CACHEABLE_PREFIXES = ['/users', '/health', '/system'];
 
+// Authenticated-safe caching middleware for GET requests:
+// - Never serves cached data across different Authorization credentials or to unauthenticated callers
+// - Never caches identity/user/health/system endpoints
+// - Clears cached GET responses after any successful write
 export default function cacheMiddleware(req, res, next) {
-  // Only cache GET requests
-  if (req.method !== 'GET') return next();
+  if (req.method !== 'GET') {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 300 && typeof cache.clear === 'function') {
+        cache.clear().catch((err) => console.error('[cacheMiddleware] clear error', err));
+      }
+    });
+    return next();
+  }
 
-  // Allow routes to opt-out or provide explicit cache keys/tags via res.locals
-  if (res.locals && res.locals.noCache) return next();
+  if (
+    (res.locals && res.locals.noCache) ||
+    NON_CACHEABLE_PREFIXES.some((prefix) => req.path.startsWith(prefix))
+  ) {
+    return next();
+  }
 
-  const key = (res.locals && res.locals.cacheKey) ? res.locals.cacheKey : req.originalUrl;
+  // Scope cache key to caller's Authorization credential so an unauthenticated request
+  // or lower-privileged user can NEVER read a cached response from an authenticated/admin session.
+  const rawAuth = String(req.headers.authorization || '').trim();
+  if (!rawAuth) {
+    return next();
+  }
+
+  const authScope = crypto.createHash('sha256').update(rawAuth).digest('hex').slice(0, 16);
+  const baseKey = res.locals && res.locals.cacheKey ? res.locals.cacheKey : req.originalUrl;
+  const key = `${authScope}:${baseKey}`;
 
   (async () => {
     try {
       const cached = await cache.get(key);
       if (cached != null) {
-        // Send cached response. We assume controllers return an object/array.
-        return res.json(typeof cached === 'object' ? cached : cached);
+        return res.json(cached);
       }
     } catch (err) {
-      // If cache read fails, log and continue; do not block request
       console.error('[cacheMiddleware] read error', err);
     }
 
-    // Wrap res.json to capture the response body
     const originalJson = res.json.bind(res);
 
     res.json = async (body) => {
       try {
-        // Read ttl/tags here, not before `next()` — controllers set
-        // `res.locals.cacheTags`/`cacheTTL` while handling the request, which
-        // runs after this middleware calls `next()`. Reading them upfront (as
-        // this used to) always saw `undefined`, silently no-op'ing every tag,
-        // so `cache.invalidateTag(...)` never had anything to invalidate.
-        const ttl = (res.locals && res.locals.cacheTTL) ? res.locals.cacheTTL : DEFAULT_CACHE_TTL;
-        const tags = (res.locals && res.locals.cacheTags) ? res.locals.cacheTags : null;
+        const shouldSkip = Boolean(
+          (res.locals && res.locals.noCache) ||
+            res.statusCode < 200 ||
+            res.statusCode >= 300 ||
+            (body && typeof body === 'object' && body.success === false),
+        );
 
-        // Store the body in cache asynchronously; don't await to avoid delaying response
-        if (Array.isArray(tags) && tags.length > 0 && cache.setWithTags) {
-          cache.setWithTags(key, body, ttl, tags).catch((e) => console.error('[cacheMiddleware] write error', e));
-        } else {
-          cache.set(key, body, ttl).catch((e) => console.error('[cacheMiddleware] write error', e));
+        if (!shouldSkip) {
+          const ttl = res.locals && res.locals.cacheTTL ? res.locals.cacheTTL : DEFAULT_CACHE_TTL;
+          const tags = res.locals && res.locals.cacheTags ? res.locals.cacheTags : null;
+
+          if (Array.isArray(tags) && tags.length > 0 && cache.setWithTags) {
+            cache.setWithTags(key, body, ttl, tags).catch((e) => console.error('[cacheMiddleware] write error', e));
+          } else {
+            cache.set(key, body, ttl).catch((e) => console.error('[cacheMiddleware] write error', e));
+          }
         }
       } catch (err) {
         console.error('[cacheMiddleware] cache set error', err);

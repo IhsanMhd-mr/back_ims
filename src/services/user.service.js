@@ -1,175 +1,153 @@
-import UserRepo from "../repositories/user.repository.js"
-// import AdminRepo from "../Repositories/adminRepository.js"
-import bcrypt from "bcrypt";
-import validator from "validator";
+import bcrypt from 'bcrypt';
+import validator from 'validator';
 import jwt from 'jsonwebtoken';
-// import nodemailer from 'nodemailer';
-import sequelize from "../config/db.js"
-// import * as fireBaseService from "../Services/firebase.service.js";
+import config from '../config/env.js';
+import UserRepo from '../repositories/user.repository.js';
+import { normalizeRole } from '../middlewares/auth.middleware.js';
+
+const signUserToken = (user) =>
+  jwt.sign(
+    {
+      userId: user.id,
+      role: user.role,
+      normalizedRole: normalizeRole(user.role),
+    },
+    config.auth.jwtSecret,
+    {
+      algorithm: 'HS256',
+      expiresIn: config.auth.jwtExpiresInSeconds,
+    },
+  );
 
 const UserService = {
+  validatorEmail: (email) => validator.isEmail(String(email || '').trim()),
 
-  validatorEmail: (email) => {
-    return validator.isEmail(email);
-  },
-  validatorPassword: (password) => {
-    const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,10}$/;
-    return passwordRegex.test(password);
-  },
-  //user registration 
-  registerUser: async (email, password, firstName, lastName, contactNumber, role) => {
+  validatorPassword: (password) => typeof password === 'string' && password.trim().length >= 6,
+
+  registerUser: async (email, password, firstName, lastName, contactNumber, role = 'user', extra = {}) => {
     try {
-      // const existingAdmin = await AdminRepo.getAdminByEmail(email);
-      // if (existingAdmin) {
-      //   return {
-      //     status: false,
-      //     message: 'Email already exists!'
-      //   };
-      // }
-      const existingUser = await UserRepo.getUserByEmail(email);
+      const normalizedEmail = String(email || '').trim().toLowerCase();
+      if (!normalizedEmail || !password || !firstName || !lastName || !contactNumber) {
+        return {
+          status: false,
+          message: 'Email, password, first name, last name, and contact number are required!',
+        };
+      }
+
+      if (!UserService.validatorEmail(normalizedEmail)) {
+        return {
+          status: false,
+          message: 'Email is invalid!',
+        };
+      }
+
+      if (!UserService.validatorPassword(password)) {
+        return {
+          status: false,
+          message: 'Password must be at least 6 characters long!',
+        };
+      }
+
+      const existingUser = await UserRepo.getUserByEmail(normalizedEmail);
       if (existingUser) {
         return {
           status: false,
-          message: 'User with this email already exists!'
+          message: 'User with this email already exists!',
         };
       }
 
-      if (!UserService.validatorEmail(email)) {
-        return {
-          status: false,
-          message: "Email is invalid!"
-        };
+      const encryptedPw = await bcrypt.hash(password, config.auth.bcryptRounds);
+      const created = await UserRepo.registerUser(
+        normalizedEmail,
+        encryptedPw,
+        firstName,
+        lastName,
+        contactNumber,
+        role,
+        extra,
+      );
+
+      if (!created) {
+        return { status: false, message: 'Failed to create user record' };
       }
 
-      // if (!UserService.validatorPassword(password)) {
-      //   return {
-      //     status: false,
-      //     message: "Password must have at least one capital letter, one lowercase letter, one number, and one special character"
-      //   };
-      // }
+      const user = await UserRepo.getUserByEmail(normalizedEmail);
+      const token = signUserToken(user);
 
-      const encrypted_pw = await bcrypt.hash(password, 10);
-      await sequelize.sync();
-      const result = await UserRepo.registerUser(email, encrypted_pw, firstName, lastName, contactNumber, role);
-      if (result) {
-        // Token generated for registration
-        const user = await UserRepo.getUserByEmail(email);
-        const token = jwt.sign(
-          { userId: user.id, role: user.role },
-          process.env.SECRET,
-          { expiresIn: 259200 }
-
-        );
-        // if (user.role == "actor") {
-        //   const actor = await ActorRepo.createActorProfile(user.id)
-        // }
-        // else if (user.role == "crew") {
-        //   const crew = await crewRepo.createCrewProfile(user.id)
-        // }
-        // else if (user.role == "director" || "producer") {
-        //   const directorOrProducer = await DirectorRepo.createDirectorProfile(user.id)
-        // }
-        return {
-          status: true,
-          message: 'User registered successfully',
-          token: token,
-          userId: user.id,
-          jobTitle: user.jobTitle
-        };
-      }
-
+      return {
+        status: true,
+        message: 'User registered successfully',
+        token,
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        normalizedRole: normalizeRole(user.role),
+      };
     } catch (error) {
-      return { status: false, message: error.message };
+      return { status: false, message: error.message || 'Registration failed' };
     }
   },
 
-
-
   userLogin: async (email, password) => {
-    try {
-      const user = await UserRepo.getUserByEmail(email);
-      if (!user) {
-        return {
-          status: false,
-          message: 'User data not found!',
-        };
-      }
-
-      const passwordMatch = await bcrypt.compare(password, user.password);
-
-      if (!passwordMatch) {
-        return {
-          status: false,
-          message: 'Incorrect password!',
-        };
-      } else {
-        //token generated for login
-        if (user) {
-          const token = jwt.sign(
-            { userId: user.id, role: user.role },
-            process.env.SECRET,
-            { expiresIn: 259200 }
-          )
-
-          const deactivatedUser = await UserRepo.getUserByEmailAdminActivate(email);
-          let access = {
-            access: "approved",
-            adminActive: (deactivatedUser.dataValues.adminActive),
-            // userActive: deactivatedUser.dataValues.userActive
-          }
-          if (deactivatedUser && (!deactivatedUser.dataValues.adminActive
-            // || !deactivatedUser.dataValues.userActive
-          )) {
-            access.access = "denied"
-
-            return {
-              status: false,
-              message: `Account Deactivated by Admin. Contact support! `,
-              access: access,
-              user: deactivatedUser
-            };
-          }
-
-          return {
-            status: true,
-            message: 'Login Successfully!',
-            token: token,
-            access: access,
-            user: user
-          };
-        } else {
-          return {
-            status: false,
-            message: 'Token generate error',
-          }
-        }
-
-      }
-    } catch (error) {
-      throw error;
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (!normalizedEmail || !password) {
+      return {
+        status: false,
+        message: 'Email and password are required!',
+      };
     }
+
+    const user = await UserRepo.getUserByEmail(normalizedEmail) || await UserRepo.getUserByEmail(String(email || '').trim());
+    if (!user) {
+      return {
+        status: false,
+        message: 'Invalid email or password!',
+      };
+    }
+
+    const passwordMatch = await bcrypt.compare(String(password), user.password);
+    if (!passwordMatch) {
+      return {
+        status: false,
+        message: 'Invalid email or password!',
+      };
+    }
+
+    const isAdminActive = user.admin_active !== false;
+    const isStatusActive = String(user.status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+    const access = {
+      access: isAdminActive && isStatusActive ? 'approved' : 'denied',
+      adminActive: isAdminActive,
+    };
+
+    if (!isAdminActive || !isStatusActive) {
+      return {
+        status: false,
+        message: 'Account Deactivated by Admin. Contact support!',
+        access,
+      };
+    }
+
+    const token = signUserToken(user);
+    const safeUser = user.get ? user.get({ plain: true }) : { ...user };
+    delete safeUser.password;
+    safeUser.normalizedRole = normalizeRole(safeUser.role);
+
+    return {
+      status: true,
+      message: 'Login Successfully!',
+      token,
+      access,
+      user: safeUser,
+    };
   },
 
   deleteUserById: async (userId) => {
-    try {
-      const result = await UserRepo.deleteUserById(userId);
-      return result > 0;
-    } catch (error) {
-      throw error;
-    }
-  },
-  getUserById: async (userId) => {
-    try {
-      const user = await UserRepo.getUserById(userId);
-      return user;
-    } catch (error) {
-      throw error;
-    }
+    const result = await UserRepo.deleteUserById(userId);
+    return result > 0;
   },
 
-
-
-
-}
+  getUserById: async (userId) => UserRepo.getUserById(userId),
+};
 
 export default UserService;
