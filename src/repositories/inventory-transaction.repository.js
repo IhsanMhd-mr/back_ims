@@ -1,5 +1,6 @@
 import { Op } from 'sequelize';
 import { InventoryTransactionHistory } from '../models/inventory-transaction.model.js';
+import { Stock } from '../models/stock.model.js';
 import sequelize from '../config/db.js';
 
 const InventoryTransactionRepo = {
@@ -26,6 +27,23 @@ const InventoryTransactionRepo = {
     }
   },
 
+  // Approval-history lineage is read from the durable transaction foreign key.
+  // The batch-number lookup exists only for legacy documents created before
+  // transaction-to-ledger lineage was introduced.
+  async getStockRecordsForTransaction(transactionRecord, options = {}) {
+    const linked = await Stock.findAll({
+      where: { inventory_transaction_id: transactionRecord.id },
+      order: [['id', 'ASC']],
+      ...options,
+    });
+    if (linked.length) return linked;
+    return Stock.findAll({
+      where: { batch_number: transactionRecord.transaction_number },
+      order: [['id', 'ASC']],
+      ...options,
+    });
+  },
+
   // Get transaction by number
   async getByNumber(transactionNumber) {
     try {
@@ -46,12 +64,21 @@ const InventoryTransactionRepo = {
       if (filters.transaction_type) where.transaction_type = filters.transaction_type;
       if (filters.status) where.status = filters.status;
       if (filters.created_by) where.created_by = filters.created_by;
-
-      const transactions = await InventoryTransactionHistory.findAll({
+      if (filters.search) where.transaction_number = { [Op.iLike]: `%${filters.search}%` };
+      if (filters.date_from || filters.date_to) {
+        where.transaction_date = {};
+        if (filters.date_from) where.transaction_date[Op.gte] = filters.date_from;
+        if (filters.date_to) where.transaction_date[Op.lte] = `${filters.date_to}T23:59:59.999Z`;
+      }
+      const page = Math.max(1, Number(filters.page) || 1);
+      const limit = Math.min(100, Math.max(1, Number(filters.limit) || 25));
+      const result = await InventoryTransactionHistory.findAndCountAll({
         where,
         order: [['createdAt', 'DESC']],
+        limit,
+        offset: (page - 1) * limit,
       });
-      return transactions;
+      return { rows: result.rows, total: result.count, page, limit };
     } catch (error) {
       console.error('[InventoryTransactionRepo] GetAll error:', error);
       throw error;

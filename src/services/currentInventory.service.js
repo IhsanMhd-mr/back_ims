@@ -1,6 +1,14 @@
 import sequelize from '../config/db.js';
+import InventoryCoreService from '../modules/inventory-core/inventoryCore.service.js';
+import { roundQty, roundMoney } from '../core/precision.js';
 
-const INVENTORY_STATUSES = new Set(['IN_STOCK', 'FULLY_ALLOCATED', 'OUT_OF_STOCK', 'INTEGRITY_ERROR']);
+const INVENTORY_STATUSES = new Set([
+  'IN_STOCK',
+  'FULLY_ALLOCATED',
+  'OUT_OF_STOCK',
+  'NEGATIVE_STOCK',
+  'INTEGRITY_ERROR',
+]);
 
 const number = (value) => Number(value || 0);
 
@@ -11,15 +19,18 @@ const normalizeRow = (row) => ({
   sku: row.sku,
   productName: row.productName,
   unit: row.unit,
-  currentPrice: number(row.currentPrice),
-  ownedQuantity: number(row.ownedQuantity),
-  reservedQuantity: number(row.reservedQuantity),
-  availableQuantity: number(row.availableQuantity),
+  currentPrice: roundMoney(row.currentPrice),
+  ownedQuantity: roundQty(row.ownedQuantity),
+  reservedQuantity: roundQty(row.reservedQuantity),
+  availableQuantity: roundQty(row.availableQuantity),
   inventoryStatus: row.inventoryStatus,
 });
 
-// This is a read-only snapshot of the two authoritative sources.  It does
-// not use stock_current_values: that table remains a rebuildable display cache.
+// Authoritative read-only snapshot of stock_records and bill_allocations.
+// Negative aggregate inventory (owned < 0 or available < 0) is a legitimate
+// operational state ('NEGATIVE_STOCK'), never clamped to zero and never
+// misclassified as INTEGRITY_ERROR (which is reserved for impossible negative
+// reservations).
 const snapshotSql = `
   WITH owned AS (
     SELECT fk_id,
@@ -44,20 +55,17 @@ const snapshotSql = `
       COALESCE(reserved.reserved_quantity, 0) AS "reservedQuantity",
       COALESCE(owned.owned_quantity, 0) - COALESCE(reserved.reserved_quantity, 0) AS "availableQuantity",
       CASE
-        WHEN COALESCE(owned.owned_quantity, 0) < 0
-          OR COALESCE(reserved.reserved_quantity, 0) < 0
-          OR COALESCE(reserved.reserved_quantity, 0) > COALESCE(owned.owned_quantity, 0)
+        WHEN COALESCE(reserved.reserved_quantity, 0) < 0
           THEN 'INTEGRITY_ERROR'
-        WHEN COALESCE(owned.owned_quantity, 0) > 0
-          AND COALESCE(owned.owned_quantity, 0) - COALESCE(reserved.reserved_quantity, 0) > 0
+        WHEN (COALESCE(owned.owned_quantity, 0) - COALESCE(reserved.reserved_quantity, 0)) < 0
+          OR COALESCE(owned.owned_quantity, 0) < 0
+          THEN 'NEGATIVE_STOCK'
+        WHEN (COALESCE(owned.owned_quantity, 0) - COALESCE(reserved.reserved_quantity, 0)) > 0
           THEN 'IN_STOCK'
         WHEN COALESCE(owned.owned_quantity, 0) > 0
           AND COALESCE(reserved.reserved_quantity, 0) = COALESCE(owned.owned_quantity, 0)
           THEN 'FULLY_ALLOCATED'
-        WHEN COALESCE(owned.owned_quantity, 0) = 0
-          AND COALESCE(reserved.reserved_quantity, 0) = 0
-          THEN 'OUT_OF_STOCK'
-        ELSE 'INTEGRITY_ERROR'
+        ELSE 'OUT_OF_STOCK'
       END AS "inventoryStatus"
     FROM product p
     LEFT JOIN owned ON owned.fk_id = p.id
@@ -136,40 +144,10 @@ const CurrentInventoryService = {
   },
 
   async getSourceBatches({ itemType, fkId }) {
-    const normalizedType = String(itemType || '').toUpperCase();
-    const id = Number(fkId);
-    if (!['PRODUCT', 'MATERIAL'].includes(normalizedType) || !Number.isInteger(id) || id <= 0) {
-      const error = new Error('A valid PRODUCT or MATERIAL identity is required');
-      error.status = 400;
-      error.code = 'INVALID_INVENTORY_IDENTITY';
-      throw error;
-    }
-    const rows = await sequelize.query(`
-      SELECT s.id AS "sourceBatchId", s.batch_number AS "batchNumber", s.date AS "receivedDate", s.cost,
-        s.qty - COALESCE(consumed.total_out, 0) AS "remainingQuantity", s.unit, s.sku, s.variant_id AS "variantId"
-      FROM stock_records s
-      LEFT JOIN (
-        SELECT source_batch_id, SUM(qty) AS total_out
-        FROM stock_records
-        WHERE movement_type = 'OUT' AND status = 'ACTIVE' AND "deletedAt" IS NULL AND source_batch_id IS NOT NULL
-        GROUP BY source_batch_id
-      ) consumed ON consumed.source_batch_id = s.id
-      WHERE s.item_type = :itemType AND s.fk_id = :fkId AND s.movement_type = 'IN'
-        AND s.status = 'ACTIVE' AND s."deletedAt" IS NULL
-        AND s.qty - COALESCE(consumed.total_out, 0) > 0
-      ORDER BY s.date ASC NULLS LAST, s.id ASC
-    `, { replacements: { itemType: normalizedType, fkId: id }, type: sequelize.QueryTypes.SELECT });
-    return rows.map((row) => ({
-      sourceBatchId: number(row.sourceBatchId), batchNumber: row.batchNumber,
-      receivedDate: row.receivedDate, cost: number(row.cost), remainingQuantity: number(row.remainingQuantity),
-      unit: row.unit, sku: row.sku, variantId: row.variantId,
-    }));
+    return InventoryCoreService.getAvailableBatches({ itemType, fkId });
   },
 
   async getSkuAvailabilityGroups({ search } = {}) {
-    // SKU search is intentionally a group: several current Product rows can
-    // share it (for example separate price variants).  Aggregate only for the
-    // parent display; the next modal always returns exact Product identities.
     const { rows } = await getSnapshotRows({ search, limit: 1000 });
     const groups = new Map();
     rows.map(normalizeRow).forEach((item) => {
@@ -185,21 +163,20 @@ const CurrentInventoryService = {
       };
       group.productIds.push(item.productId);
       if (!group.unit && item.unit) group.unit = item.unit;
-      group.availableQuantity += item.availableQuantity;
+      group.availableQuantity = roundQty(group.availableQuantity + item.availableQuantity);
       if (item.inventoryStatus === 'INTEGRITY_ERROR') group.inventoryStatus = 'INTEGRITY_ERROR';
       groups.set(key, group);
     });
     for (const group of groups.values()) {
       if (group.inventoryStatus !== 'INTEGRITY_ERROR') {
-        group.inventoryStatus = group.availableQuantity > 0 ? 'IN_STOCK' : 'OUT_OF_STOCK';
+        if (group.availableQuantity < 0) group.inventoryStatus = 'NEGATIVE_STOCK';
+        else if (group.availableQuantity > 0) group.inventoryStatus = 'IN_STOCK';
+        else group.inventoryStatus = 'OUT_OF_STOCK';
       }
     }
     return [...groups.values()].sort((a, b) => a.sku.localeCompare(b.sku));
   },
 
-  // Materials are not bill-reserved today, but they use the same stock ledger
-  // ownership calculation. Keep this in the inventory read model so outbound
-  // transactions never invent a second client-side stock formula.
   async getCurrentMaterialInventoryByIds(materialIds) {
     const ids = [...new Set((materialIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
     if (!ids.length) return [];
@@ -215,21 +192,27 @@ const CurrentInventoryService = {
         COALESCE(owned.owned_quantity, 0) AS "availableQuantity",
         CASE WHEN COALESCE(owned.owned_quantity, 0) > 0 THEN 'IN_STOCK'
              WHEN COALESCE(owned.owned_quantity, 0) = 0 THEN 'OUT_OF_STOCK'
-             ELSE 'INTEGRITY_ERROR' END AS "inventoryStatus"
+             ELSE 'NEGATIVE_STOCK' END AS "inventoryStatus"
       FROM material m
       LEFT JOIN owned ON owned.fk_id = m.id
       WHERE m.status = 'ACTIVE' AND m.deleted_at IS NULL AND m.id IN (:materialIds)
       ORDER BY m.name ASC, m.id ASC
     `, { replacements: { materialIds: ids }, type: sequelize.QueryTypes.SELECT });
     return rows.map((row) => ({
-      materialId: number(row.materialId), inventoryKey: `MATERIAL:${row.materialId}`,
-      variantId: row.variantId, sku: row.sku, materialName: row.materialName, unit: row.unit,
-      ownedQuantity: number(row.ownedQuantity), reservedQuantity: 0,
-      availableQuantity: number(row.availableQuantity), inventoryStatus: row.inventoryStatus,
+      materialId: number(row.materialId),
+      inventoryKey: `MATERIAL:${row.materialId}`,
+      variantId: row.variantId,
+      sku: row.sku,
+      materialName: row.materialName,
+      unit: row.unit,
+      ownedQuantity: roundQty(row.ownedQuantity),
+      reservedQuantity: 0,
+      availableQuantity: roundQty(row.availableQuantity),
+      inventoryStatus: row.inventoryStatus,
     }));
   },
 
-  async getMaterialSkuAvailabilityGroups({ search } = {}) {
+  async getMaterialSkuGroups({ search } = {}) {
     const cleanSearch = String(search || '').trim();
     const rows = await sequelize.query(`
       WITH owned AS (
@@ -242,23 +225,36 @@ const CurrentInventoryService = {
         COALESCE(owned.owned_quantity, 0) AS "availableQuantity",
         CASE WHEN COALESCE(owned.owned_quantity, 0) > 0 THEN 'IN_STOCK'
              WHEN COALESCE(owned.owned_quantity, 0) = 0 THEN 'OUT_OF_STOCK'
-             ELSE 'INTEGRITY_ERROR' END AS "inventoryStatus"
+             ELSE 'NEGATIVE_STOCK' END AS "inventoryStatus"
       FROM material m
       LEFT JOIN owned ON owned.fk_id = m.id
       WHERE m.status = 'ACTIVE' AND m.deleted_at IS NULL
         AND (:search IS NULL OR m.name ILIKE :search OR m.sku ILIKE :search OR m.variant_id ILIKE :search)
+      ORDER BY m.sku ASC, m.id ASC
+      LIMIT 1000
     `, { replacements: { search: cleanSearch ? `%${cleanSearch}%` : null }, type: sequelize.QueryTypes.SELECT });
     const groups = new Map();
     rows.forEach((row) => {
       const key = `${row.sku}\u0000${row.materialName}`;
-      const group = groups.get(key) || { sku: row.sku, materialName: row.materialName, unit: row.unit, materialIds: [], availableQuantity: 0, inventoryStatus: 'IN_STOCK', availabilityScope: 'AGGREGATED_VARIANTS' };
+      const group = groups.get(key) || {
+        sku: row.sku,
+        materialName: row.materialName,
+        unit: row.unit,
+        materialIds: [],
+        availableQuantity: 0,
+        inventoryStatus: 'IN_STOCK',
+        availabilityScope: 'AGGREGATED_VARIANTS',
+      };
       group.materialIds.push(number(row.materialId));
-      group.availableQuantity += number(row.availableQuantity);
-      if (row.inventoryStatus === 'INTEGRITY_ERROR') group.inventoryStatus = 'INTEGRITY_ERROR';
+      group.availableQuantity = roundQty(group.availableQuantity + number(row.availableQuantity));
       groups.set(key, group);
     });
-    for (const group of groups.values()) if (group.inventoryStatus !== 'INTEGRITY_ERROR') group.inventoryStatus = group.availableQuantity > 0 ? 'IN_STOCK' : 'OUT_OF_STOCK';
-    return [...groups.values()].sort((a, b) => String(a.sku || '').localeCompare(String(b.sku || '')));
+    for (const group of groups.values()) {
+      if (group.availableQuantity < 0) group.inventoryStatus = 'NEGATIVE_STOCK';
+      else if (group.availableQuantity > 0) group.inventoryStatus = 'IN_STOCK';
+      else group.inventoryStatus = 'OUT_OF_STOCK';
+    }
+    return [...groups.values()];
   },
 };
 

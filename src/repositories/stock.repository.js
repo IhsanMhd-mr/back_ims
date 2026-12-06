@@ -28,7 +28,7 @@ const StockRepo = {
             const createdStocks = await Stock.bulkCreate(stockDataArray, bulkOptions);
             console.log(`[StockRepo] ✅ Success: ${createdStocks.length} created`);
             // Refresh current values for all affected items
-            await refreshCurrentValueBulk(createdStocks).catch(err => console.error('Refresh error:', err));
+            await refreshCurrentValueBulk(createdStocks, options).catch(err => console.error('Refresh error:', err));
             return { success: true, data: createdStocks, message: `${createdStocks.length} stock records created` };
         } catch (error) {
             console.error(`[StockRepo] Bulk create ERROR:`);
@@ -978,7 +978,7 @@ const StockRepo = {
                 }
             });
 
-            return { success: true, opening_stock: Math.max(0, opening_stock) };
+            return { success: true, opening_stock };
         } catch (error) {
             console.error('Error in getOpeningStock:', error);
             return { success: false, message: error.message };

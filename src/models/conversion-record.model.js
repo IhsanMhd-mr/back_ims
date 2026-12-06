@@ -45,6 +45,10 @@ export const ConversionRecord = sequelize.define(
       type: DataTypes.TEXT,
       allowNull: true,
     },
+    production_metadata: {
+      type: DataTypes.JSON,
+      allowNull: true,
+    },
     status: {
       type: DataTypes.STRING,
       allowNull: false,

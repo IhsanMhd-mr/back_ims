@@ -9,6 +9,9 @@ export const IdempotencyKey = sequelize.define('IdempotencyKey', {
   idempotency_key: { type: DataTypes.STRING(255), allowNull: false },
   request_hash: { type: DataTypes.STRING(64), allowNull: false },
   bill_id: { type: DataTypes.INTEGER, allowNull: true },
+  reference_type: { type: DataTypes.STRING(64), allowNull: true },
+  reference_id: { type: DataTypes.STRING(128), allowNull: true },
+  response_snapshot: { type: DataTypes.JSON, allowNull: true },
   status: { type: DataTypes.STRING, allowNull: false, defaultValue: 'COMPLETED' },
 }, {
   tableName: 'idempotency_keys',

@@ -145,7 +145,7 @@ export const Stock = sequelize.define('Stock', {
 
 // Utility function to refresh current quantity for a single item (item_type + fk_id)
 // This maintains a running total of quantities, making calculations simpler for various future needs
-export const refreshCurrentValue = async (instanceOrInfo) => {
+export const refreshCurrentValue = async (instanceOrInfo, options = {}) => {
     try {
         // instanceOrInfo may be a model instance or a simple { item_type, fk_id }
         const itemType = instanceOrInfo.item_type || (instanceOrInfo instanceof Object && instanceOrInfo.item_type) || null;
@@ -165,11 +165,11 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
                 MAX(item_name) AS item_name,
                 MAX(unit) AS unit,
                 MAX(date) AS last_movement_date,
-                (SELECT cost FROM stock_records WHERE item_type = :itemType AND fk_id = :fk AND status = 'ACTIVE' ORDER BY date DESC, id DESC LIMIT 1) AS last_cost
+                (SELECT cost FROM stock_records WHERE item_type = :itemType AND fk_id = :fk AND status = 'ACTIVE' AND "deletedAt" IS NULL ORDER BY date DESC, id DESC LIMIT 1) AS last_cost
             FROM stock_records
-            WHERE status = 'ACTIVE' AND item_type = :itemType AND fk_id = :fk
+            WHERE status = 'ACTIVE' AND "deletedAt" IS NULL AND item_type = :itemType AND fk_id = :fk
         `;
-        const rows = await sequelize.query(sql, { replacements: { itemType, fk }, type: sequelize.QueryTypes.SELECT });
+        const rows = await sequelize.query(sql, { replacements: { itemType, fk }, type: sequelize.QueryTypes.SELECT, ...(options.transaction ? { transaction: options.transaction } : {}) });
         const row = Array.isArray(rows) && rows.length > 0 ? rows[0] : {};
         
         const currentQuantity = Number(row.current_quantity || 0);
@@ -208,7 +208,8 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
                 unit, 
                 lastDate: lastMovementDate,
                 lastCost 
-            } 
+            },
+            ...(options.transaction ? { transaction: options.transaction } : {})
         });
         
         console.log(`[refreshCurrentValue] Updated ${itemType}:${fk} → ${currentQuantity} ${unit || ''}`);
@@ -220,7 +221,7 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
 };
 
 // Utility function to refresh current values for multiple items
-export const refreshCurrentValueBulk = async (instances) => {
+export const refreshCurrentValueBulk = async (instances, options = {}) => {
     try {
         if (!Array.isArray(instances) || instances.length === 0) {
             console.warn('[refreshCurrentValueBulk] No instances provided');
@@ -238,7 +239,7 @@ export const refreshCurrentValueBulk = async (instances) => {
         // Refresh each unique item
         const results = [];
         for (const v of unique.values()) {
-            const value = await refreshCurrentValue(v);
+            const value = await refreshCurrentValue(v, options);
             results.push({ item_type: v.item_type, fk_id: v.fk_id, current_value: value });
         }
         
