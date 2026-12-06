@@ -3,17 +3,12 @@
 // For Redis, set `process.env.REDIS_URL` (Render provides this) and optionally
 // set `process.env.USE_REDIS = 'true'` to enable Redis at runtime.
 
-import dotenv from 'dotenv';
-dotenv.config();
+import config from '../config/env.js';
 
-// Single boolean flag to switch engines. For now we force in-memory to avoid
-// accidental Redis usage during development/testing. To enable Redis later,
-// change this line to `const USE_REDIS = process.env.USE_REDIS === 'true'` or
-// set the environment variable `USE_REDIS='true'` and restart the server.
-const USE_REDIS = false; // <-- using in-memory cache only for now
+const USE_REDIS = config.cache.useRedis;
 
 // Default TTL used by example controllers when not specified
-export const DEFAULT_CACHE_TTL = 60; // seconds
+export const DEFAULT_CACHE_TTL = config.cache.defaultTtlSeconds;
 
 // ------------------ In-memory cache engine ------------------
 const memoryStore = new Map();
@@ -82,6 +77,13 @@ const memoryCache = {
 
   async delete(key) {
     return memoryStore.delete(key);
+  },
+
+  async clear() {
+    const count = memoryStore.size;
+    memoryStore.clear();
+    memoryTagMap.clear();
+    return count;
   }
 };
 
@@ -91,7 +93,7 @@ if (USE_REDIS) {
   try {
     // Lazy-import ioredis to keep local development lightweight when not used
     const Redis = (await import('ioredis')).default;
-    const redisUrl = process.env.REDIS_URL;
+    const redisUrl = config.cache.redisUrl;
     if (!redisUrl) {
       console.warn('USE_REDIS is true but REDIS_URL is not set. Falling back to memory cache.');
       redisCache = memoryCache;

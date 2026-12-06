@@ -1,95 +1,108 @@
 import { Sequelize } from 'sequelize';
-import dotenv from 'dotenv';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import config, { assertValidBackendConfig } from './env.js';
+import logger from '../utils/logger.js';
 
-// Resolve .env relative to this file's location (back_ims/.env), not process.cwd(),
-// so it loads correctly regardless of how/where the process is launched from.
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+// Validate configuration immediately on startup so no invalid or incomplete
+// deployment mode can silently fall back to local PostgreSQL or insecure defaults.
+assertValidBackendConfig(config);
 
-// Query logging with performance timing
-const queryLogger = (query, timing) => {
+const createQueryLogger = (cfg) => (query, timing) => {
   const executionTime = timing || 0;
-  
-  // Only log slow queries (> 100ms) in production
-  if (process.env.NODE_ENV === 'production' && executionTime < 100) {
+  if (cfg.env.isStrictSecurity && executionTime < cfg.db.slowQueryThresholdMs && !cfg.db.logSql) {
     return;
   }
-  
-  // Color code by performance
-  const color = executionTime > 1000 ? '\x1b[31m' : executionTime > 500 ? '\x1b[33m' : '\x1b[32m';
-  const reset = '\x1b[0m';
-  
-  if (process.env.LOG_SQL === 'true' || executionTime > 500) {
-    console.log(`${color}[SQL ${executionTime}ms]${reset}`, query.substring(0, 200));
-    if (executionTime > 1000) {
-      console.warn('⚠️  SLOW QUERY DETECTED (>1s)');
+
+  if (cfg.db.logSql || executionTime >= cfg.db.slowQueryThresholdMs) {
+    const snippet = String(query || '').substring(0, 200);
+    if (executionTime >= 1000) {
+      logger.warn(`Slow SQL query (${executionTime}ms): ${snippet}`);
+    } else {
+      logger.debug(`SQL (${executionTime}ms): ${snippet}`);
     }
   }
 };
 
-// Support both cloud (DATABASE_URL) and local database configurations
-let sequelize;
-console.log('Database URL:', process.env.DATABASE_URL);
-if (process.env.DATABASE_URL) {
-    // Cloud database (Neon or similar)
-    console.log('🌐 Using cloud database (DATABASE_URL)');
-    sequelize = new Sequelize(process.env.DATABASE_URL, {
-        dialect: 'postgres',
-        logging: queryLogger,
-        benchmark: true, // Enable timing
-        pool: {
-            max: 10, // Increased from 5
-            min: 2,  // Increased from 0
-            acquire: 30000,
-            idle: 10000
-        },
-        ssl: true,
-        native: false
-    });
-} else {
-    // Local database
-    const { DB_NAME, DB_USER, DB_PASS, DB_HOST, DB_PORT } = process.env;
-    if (!DB_NAME || !DB_USER || !DB_PASS) {
-        throw new Error(
-            'Missing required DB_NAME/DB_USER/DB_PASS environment variables. ' +
-            'Check that back_ims/.env exists and is being loaded correctly.'
-        );
-    }
-    console.log('🏠 Using local database');
-    sequelize = new Sequelize(DB_NAME, DB_USER, DB_PASS, {
-        host: DB_HOST || 'localhost',
-        port: DB_PORT || 5432,
-        dialect: 'postgres',
-        logging: queryLogger,
-        benchmark: true, // Enable timing
-        pool: {
-            max: 10, // Increased from 5
-            min: 2,  // Increased from 0
-            acquire: 30000,
-            idle: 10000
+export function createSequelizeInstance(cfg = config) {
+  const dialectOptions = {
+    connectionTimeoutMillis: cfg.db.connectTimeoutMs,
+    statement_timeout: cfg.db.statementTimeoutMs,
+    ...(cfg.db.ssl
+      ? {
+          ssl: {
+            require: true,
+            rejectUnauthorized: cfg.db.sslRejectUnauthorized,
+          },
         }
-    });
+      : {}),
+  };
+
+  const commonOptions = {
+    dialect: 'postgres',
+    logging: createQueryLogger(cfg),
+    benchmark: true,
+    pool: {
+      max: cfg.db.pool.max,
+      min: cfg.db.pool.min,
+      acquire: cfg.db.pool.acquire,
+      idle: cfg.db.pool.idle,
+    },
+    dialectOptions,
+    native: false,
+  };
+
+  if (cfg.db.connectionMode === 'url') {
+    if (!cfg.db.url) {
+      throw new Error(`DATABASE_URL is required for IMS_ENV="${cfg.env.mode}"`);
+    }
+    return new Sequelize(cfg.db.url, commonOptions);
+  }
+
+  return new Sequelize(cfg.db.name, cfg.db.user, cfg.db.pass, {
+    ...commonOptions,
+    host: cfg.db.host,
+    port: cfg.db.port,
+  });
 }
 
-// Test database connection function
-export const testConnection = async () => {
-    try {
-        await sequelize.authenticate();
-        console.log('Database connection established successfully');
-        return true;
-    } catch (error) {
-        console.error('Unable to connect to the database:', error);
-        return false;
-    }
+logger.info(
+  `Configured PostgreSQL target for mode="${config.env.mode}": ${config.db.maskedTarget}`,
+);
+
+const sequelize = createSequelizeInstance(config);
+
+export const testConnection = async (instance = sequelize) => {
+  const startedAt = Date.now();
+  try {
+    await instance.authenticate();
+    const latencyMs = Date.now() - startedAt;
+    logger.info(`Database connection established (${latencyMs}ms)`);
+    return true;
+  } catch (error) {
+    logger.error('Unable to connect to PostgreSQL database', {
+      mode: config.env.mode,
+      target: config.db.maskedTarget,
+      code: error?.parent?.code || error?.original?.code || error?.name,
+      message: error?.message,
+    });
+    return false;
+  }
 };
 
-// // Just syncs models without changing existing tables
-// await sequelize.sync();
-// // Drops all tables and recreates them
-// await sequelize.sync({ force: true });
-// // Modifies existing tables to match models
-// await sequelize.sync({ alter: true });
+export const checkDatabaseHealth = async (instance = sequelize) => {
+  const startedAt = Date.now();
+  try {
+    await instance.query('SELECT 1 AS ok');
+    return {
+      connected: true,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (error) {
+    return {
+      connected: false,
+      latencyMs: Date.now() - startedAt,
+      errorCode: error?.parent?.code || error?.original?.code || 'DB_UNREACHABLE',
+    };
+  }
+};
 
 export default sequelize;
