@@ -16,7 +16,7 @@ const UserRepo = {
     }
   },
 
-  registerUser: async (email, password, firstName, lastName, contactNumber, role) => {
+  registerUser: async (email, password, firstName, lastName, contactNumber, role = 'user', extra = {}) => {
     try {
       const result = await User.create({
         email: email,
@@ -24,7 +24,9 @@ const UserRepo = {
         first_name: firstName,
         last_name: lastName,
         contact_number: contactNumber,
-        role: role
+        role: role || 'user',
+        ...(extra.nic !== undefined ? { nic: extra.nic } : {}),
+        ...(extra.status !== undefined ? { status: extra.status } : {}),
       });
       return !!result; // Returning boolean indicating success or failure
     } catch (error) {
@@ -91,8 +93,19 @@ const UserRepo = {
     try {
       const user = await User.findByPk(id);
       if (!user) return { success: false, message: 'User not found' };
-      await user.update(updateData);
-      return { success: true, data: user, message: 'User updated successfully' };
+      const safeUpdate = { ...updateData };
+      delete safeUpdate.id;
+      if (safeUpdate.password !== undefined) {
+        if (typeof safeUpdate.password === 'string' && safeUpdate.password.trim().length > 0) {
+          safeUpdate.password = await bcrypt.hash(safeUpdate.password, 10);
+        } else {
+          delete safeUpdate.password;
+        }
+      }
+      await user.update(safeUpdate);
+      const plain = user.get({ plain: true });
+      delete plain.password;
+      return { success: true, data: plain, message: 'User updated successfully' };
     } catch (error) {
       return { success: false, message: error.message };
     }
@@ -103,7 +116,9 @@ const UserRepo = {
       const user = await User.findByPk(id);
       if (!user) return { success: false, message: 'User not found' };
       await user.update({ status });
-      return { success: true, data: user, message: 'User status updated successfully' };
+      const plain = user.get({ plain: true });
+      delete plain.password;
+      return { success: true, data: plain, message: 'User status updated successfully' };
     } catch (error) {
       return { success: false, message: error.message };
     }

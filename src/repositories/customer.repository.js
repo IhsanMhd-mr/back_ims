@@ -16,7 +16,12 @@ const CustomerRepo = {
         const nextId = last ? last.id + 1 : 1;
         unique_id = `CUST${String(nextId).padStart(4, '0')}`;
       
-      const toCreate = { ...payload, unique_id };
+      const toCreate = {
+        ...payload,
+        unique_id,
+        contact_no: payload.contact_no ?? payload.contact ?? null,
+        remarks: payload.remarks ?? payload.notes ?? null,
+      };
       const result = await Customer.create(toCreate);
       return { success: true, data: result, message: 'Customer created' };
     } catch (error) {
@@ -83,7 +88,12 @@ const CustomerRepo = {
     try {
       const cust = await Customer.findByPk(id);
       if (!cust) return { success: false, message: 'Customer not found' };
-      await cust.update(updateData);
+      const normalizedUpdate = {
+        ...updateData,
+        ...(updateData.contact !== undefined && updateData.contact_no === undefined ? { contact_no: updateData.contact } : {}),
+        ...(updateData.notes !== undefined && updateData.remarks === undefined ? { remarks: updateData.notes } : {}),
+      };
+      await cust.update(normalizedUpdate);
       return { success: true, data: cust, message: 'Customer updated' };
     } catch (error) {
       return { success: false, message: error?.message };

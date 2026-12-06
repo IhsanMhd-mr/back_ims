@@ -7,39 +7,44 @@ const MaterialRepo = {
         try {
             console.log("[MaterialRepo] CREATE - Input data:", materialData);
 
-            // Fetch existing materials ordered by SKU (DESC) to get the latest
-            const skuList = await MaterialRepo.getMaterialSkuGroups({ order: [['sku', 'DESC']] });
-            
-            // Handle empty database - generate initial SKU
-            if (!skuList.success || !skuList.data || skuList.data.length === 0) {
-                const initialSku = 'MT0001';
-                materialData.sku = initialSku;
-                materialData.variant_id = initialSku;
-                console.log("[MaterialRepo] CREATE - No existing materials, using initial SKU:", initialSku);
-                
-                const newMaterial = await Material.create(materialData);
-                return { success: true, data: newMaterial, message: 'Material created successfully' };
+            const allExisting = await Material.findAll({
+                attributes: ['sku', 'variant_id'],
+                paranoid: false,
+            });
+
+            const existingSkus = new Set();
+            const existingVariants = new Set();
+            let hasMatPrefix = false;
+            let maxNum = 0;
+
+            for (const row of allExisting) {
+                const s = String(row.sku || '').trim();
+                const v = String(row.variant_id || '').trim();
+                if (s) existingSkus.add(s.toUpperCase());
+                if (v) existingVariants.add(v.toUpperCase());
+                const m = s.match(/^(MAT|MT)(\d+)$/i);
+                if (m) {
+                    if (m[1].toUpperCase() === 'MAT') hasMatPrefix = true;
+                    const n = parseInt(m[2], 10);
+                    if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+                }
             }
 
-            // Get the last (highest) SKU and parse it
-            const lastSku = skuList.data[0].sku;
-            console.log("[MaterialRepo] CREATE - Last SKU found:", lastSku);
-            
-            const match = lastSku.match(/^([a-zA-Z]+)(\d+)$/);
-            if (!match) {
-                return { success: false, message: `Invalid SKU format: ${lastSku}. Expected format: MAT0001, MAT0002, etc.` };
+            const prefix = hasMatPrefix || existingSkus.size > 0 ? 'MAT' : 'MT';
+            let nextNum = maxNum + 1;
+            let newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
+            while (existingSkus.has(newSku.toUpperCase()) || existingVariants.has(newSku.toUpperCase())) {
+                nextNum += 1;
+                newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
             }
 
-            const typeWord = match[1];
-            const skuNumber = match[2];
-            
-            // Increment numeric part
-            let newSkuNumber = parseInt(skuNumber, 10) + 1;
-            let newSku = typeWord + String(newSkuNumber).padStart(4, '0');
-            
             materialData.sku = newSku;
             materialData.variant_id = newSku;
             console.log("[MaterialRepo] CREATE - Generated new SKU:", newSku);
+
+            if (materialData.qty !== undefined && materialData.qty !== null && materialData.quantity === undefined) {
+                materialData.quantity = parseInt(materialData.qty, 10);
+            }
 
             const newMaterial = await Material.create(materialData);
             return { success: true, data: newMaterial, message: 'Material created successfully' };
@@ -154,6 +159,8 @@ const MaterialRepo = {
             const offset = (page - 1) * limit;
             const where = {
                 [Op.or]: [
+                    { sku: { [Op.iLike]: `%${searchTerm}%` } },
+                    { variant_id: { [Op.iLike]: `%${searchTerm}%` } },
                     { name: { [Op.iLike]: `%${searchTerm}%` } },
                     { description: { [Op.iLike]: `%${searchTerm}%` } }
                 ]
@@ -276,7 +283,7 @@ const MaterialRepo = {
                 // compute highest numeric suffix for pattern baseSku*<num>
                 let maxNum = 0;
                 const esc = baseSku.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                const re = new RegExp(`^${esc}\*(\\d+)$`, 'i');
+                const re = new RegExp(`^${esc}\\*(\\d+)$`, 'i');
                 for (const row of candidates) {
                     const vid = String(row.variant_id || '');
                     if (vid.toLowerCase() === baseSku.toLowerCase()) continue; // base exists
@@ -355,7 +362,8 @@ const MaterialRepo = {
 
             // set the new variant id and apply overrides
             toCreate.variant_id = newVariantId;
-            Object.assign(toCreate, overrides);
+            const { id: _id, sku: _sku, variant_id: _vid, createdAt: _ca, updatedAt: _ua, deletedAt: _da, ...safeOverrides } = overrides || {};
+            Object.assign(toCreate, safeOverrides);
             // compatibility: ensure `quantity` is present when cloning from older rows using `weight` or `qty`
             if (overrides.quantity === undefined) {
                 if (toCreate.qty !== undefined && toCreate.qty !== null) toCreate.quantity = parseInt(toCreate.qty, 10);

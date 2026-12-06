@@ -7,44 +7,37 @@ const ProductRepo = {
         try {
             console.log('[ProductRepo] CREATE - Input data:', productData);
 
-            // Fetch existing products ordered by SKU (DESC) to get the latest
-            const skuList = await ProductRepo.getSkuGroups({ order: [['sku', 'DESC']] });
-            
-            // Handle empty database - generate initial SKU
-            if (!skuList.success || !skuList.data || skuList.data.length === 0) {
-                const initialSku = 'PR0001';
-                productData.sku = initialSku;
-                productData.variant_id = initialSku;
-                console.log("[ProductRepo] CREATE - No existing products, using initial SKU:", initialSku);
-                
-                // Map incoming frontend `qty` or legacy `weight` to the new `quantity` column
-                if (productData.qty !== undefined && productData.qty !== null) {
-                    productData.quantity = parseInt(productData.qty, 10);
-                } else if (productData.weight !== undefined && productData.weight !== null) {
-                    productData.quantity = parseInt(productData.weight, 10);
+            const allExisting = await Product.findAll({
+                attributes: ['sku', 'variant_id'],
+                paranoid: false,
+            });
+
+            const existingSkus = new Set();
+            const existingVariants = new Set();
+            let hasProdPrefix = false;
+            let maxNum = 0;
+
+            for (const row of allExisting) {
+                const s = String(row.sku || '').trim();
+                const v = String(row.variant_id || '').trim();
+                if (s) existingSkus.add(s.toUpperCase());
+                if (v) existingVariants.add(v.toUpperCase());
+                const m = s.match(/^(PROD|PR)(\d+)$/i);
+                if (m) {
+                    if (m[1].toUpperCase() === 'PROD') hasProdPrefix = true;
+                    const n = parseInt(m[2], 10);
+                    if (!Number.isNaN(n) && n > maxNum) maxNum = n;
                 }
-                
-                const newProduct = await Product.create(productData);
-                console.log('[ProductRepo] CREATE - Product created successfully:', newProduct.id);
-                return { success: true, data: newProduct, message: 'Product created successfully' };
             }
 
-            // Get the last (highest) SKU and parse it
-            const lastSku = skuList.data[0].sku;
-            console.log("[ProductRepo] CREATE - Last SKU found:", lastSku);
-            
-            const match = lastSku.match(/^([a-zA-Z]+)(\d+)$/);
-            if (!match) {
-                return { success: false, message: `Invalid SKU format: ${lastSku}. Expected format: PROD0001, PROD0002, etc.` };
+            const prefix = hasProdPrefix || existingSkus.size > 0 ? 'PROD' : 'PR';
+            let nextNum = maxNum + 1;
+            let newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
+            while (existingSkus.has(newSku.toUpperCase()) || existingVariants.has(newSku.toUpperCase())) {
+                nextNum += 1;
+                newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
             }
 
-            const typeWord = match[1];
-            const skuNumber = match[2];
-            
-            // Increment numeric part
-            let newSkuNumber = parseInt(skuNumber, 10) + 1;
-            let newSku = typeWord + String(newSkuNumber).padStart(4, '0');
-            
             productData.sku = newSku;
             productData.variant_id = newSku;
             console.log("[ProductRepo] CREATE - Generated new SKU:", newSku);
@@ -242,6 +235,8 @@ const ProductRepo = {
             const offset = (page - 1) * limit;
             const where = {
                 [Op.or]: [
+                    { sku: { [Op.iLike]: `%${searchTerm}%` } },
+                    { variant_id: { [Op.iLike]: `%${searchTerm}%` } },
                     { name: { [Op.iLike]: `%${searchTerm}%` } },
                     { description: { [Op.iLike]: `%${searchTerm}%` } }
                 ]
@@ -303,7 +298,7 @@ const ProductRepo = {
                 // compute highest numeric suffix for pattern baseSku*<num>
                 let maxNum = 0;
                 const esc = baseSku.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                const re = new RegExp(`^${esc}\*(\\d+)$`, 'i');
+                const re = new RegExp(`^${esc}\\*(\\d+)$`, 'i');
                 for (const row of candidates) {
                     const vid = String(row.variant_id || '');
                     if (vid.toLowerCase() === baseSku.toLowerCase()) continue; // base exists
@@ -382,7 +377,8 @@ const ProductRepo = {
 
             // set the new variant id and apply overrides
             toCreate.variant_id = newVariantId;
-            Object.assign(toCreate, overrides);
+            const { id: _id, sku: _sku, variant_id: _vid, createdAt: _ca, updatedAt: _ua, deletedAt: _da, ...safeOverrides } = overrides || {};
+            Object.assign(toCreate, safeOverrides);
             // compatibility: ensure `quantity` is present when cloning from older rows using `weight` or `qty`
             if (overrides.quantity === undefined) {
                 if (toCreate.qty !== undefined && toCreate.qty !== null) toCreate.quantity = parseInt(toCreate.qty, 10);
