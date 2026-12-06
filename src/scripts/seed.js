@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import config from '../config/env.js';
 import sequelize from '../config/db.js';
 import bcrypt from 'bcrypt';
 import { User } from '../models/user.model.js';
@@ -8,6 +9,10 @@ import { Bill } from '../models/bill.model.js';
 import { ItemSale } from '../models/item-sale.model.js';
 
 const seed = async () => {
+  if (!config.env.isLocal) {
+    console.error(`[SAFETY BLOCK] Refusing to run seed.js in IMS_ENV="${config.env.mode}" (${config.db.maskedTarget}). Seed scripts are restricted to local development.`);
+    process.exit(1);
+  }
   try {
     console.log('Testing DB connection...');
     await sequelize.authenticate();

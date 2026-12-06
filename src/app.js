@@ -1,191 +1,188 @@
-import express from "express";
-import cors from "cors";
-import sequelize, { testConnection } from "./config/db.js";
-
-// Import routes
-import userRouter from "./routes/user.router.js";
-import matRouter from "./routes/mat.router.js";
-import productRouter from "./routes/product.router.js";
-import stockRouter from "./routes/stock.router.js";
-import saleRouter from "./routes/sale.router.js";
-import billRouter from "./routes/bill.router.js";
-import customerRouter from "./routes/customer.router.js";
-import vendorRouter from "./routes/vendor.router.js";
-import conversionRouter from "./routes/conversion.router.js";
-import productionRouter from "./routes/production.router.js";
-import stockCurrentRouter from "./routes/stockCurrent.routes.js";
-import printTemplateRouter from "./routes/printTemplate.router.js";
-import inventoryTransactionRouter from "./routes/inventory-transaction.router.js";
-import currentInventoryRouter from './routes/currentInventory.router.js';
-// ... other route imports
-
-// Request / tracing middlewares
+import express from 'express';
+import cors from 'cors';
+import config, { assertValidBackendConfig } from './config/env.js';
+import sequelize, { testConnection } from './config/db.js';
+import logger from './utils/logger.js';
 import requestLogger from './middlewares/request.logger.js';
 import idDisplayer from './middlewares/id.displayer.js';
 import errorLogger from './middlewares/error.logger.js';
 import cacheMiddleware from './middlewares/cache.middleware.js';
-import './models/associations.js';
+import authMiddleware from './middlewares/auth.middleware.js';
+import {
+  securityHeadersMiddleware,
+  httpsEnforcementMiddleware,
+  requestTimeoutMiddleware,
+  apiRateLimiter,
+} from './middlewares/security.middleware.js';
+import { composeModules } from './core/moduleRegistry.js';
+import { createHealthRouter } from './core/health.routes.js';
+import applicationModules from './modules/index.js';
 
-// Cron Jobs
-import initMonthlySummaryCron from './tasks/monthlySummaryCron.js';
-
-
-
+assertValidBackendConfig(config);
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+app.disable('x-powered-by');
 
-// CORS configuration (Option 3 - detect environment)
-// Build allowed origins list from env (preferred) or sensible defaults.
-// Normalize entries: strip quotes, add protocol if missing, remove paths, dedupe.
-const parseAllowedOrigins = (raw) => {
-    if (!raw) return [];
-    const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
-    const origins = parts.map(p => {
-        // remove surrounding quotes if any
-        let v = p.replace(/^\"+|\"+$/g, '').replace(/^\'+|\'+$/g, '');
-        try {
-            // Try to parse as URL; if it contains a path, URL.origin will strip it
-            const u = new URL(v);
-            return u.origin;
-        } catch (e) {
-            try {
-                // Prepend http if protocol missing
-                const u2 = new URL('http://' + v);
-                return u2.origin;
-            } catch (e2) {
-                return null;
-            }
-        }
-    }).filter(Boolean);
-    // dedupe while preserving order
-    return Array.from(new Set(origins));
-};
-
-let allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
-if (!allowedOrigins || allowedOrigins.length === 0) {
-    allowedOrigins = [
-        'http://localhost:5173',
-        'http://localhost:3000',
-        'https://ihsanmhd-mr.github.io'
-    ];
+if (config.server.trustProxy) {
+  app.set('trust proxy', 1);
 }
 
-app.use(cors({
-    origin: (origin, callback) => {
-        // Allow server-to-server or curl requests with no origin
-        if (!origin) return callback(null, true);
+const serverState = {
+  initialized: false,
+  shuttingDown: false,
+  moduleMetadata: null,
+};
 
-        // In development allow local origins; in production allow ALLOWED_ORIGINS or GitHub Pages
-        if (process.env.NODE_ENV === 'production') {
-            const isGitHubPages = origin.endsWith('.github.io') || origin === 'https://ihsanmhd-mr.github.io';
-            const allowed = allowedOrigins.includes(origin) || isGitHubPages;
-            if (!allowed) return callback(new Error('CORS blocked'));
-            return callback(null, true);
-        }
+const allowedOriginsSet = new Set(config.cors.allowedOrigins);
 
-        // development: allow specified local origins
-        if (allowedOrigins.includes(origin)) return callback(null, true);
-        return callback(new Error('CORS blocked in dev'));
-    },
-    credentials: true
-}));
-
-// Render sometimes strips headers; add a fallback that echoes origin when allowed
-app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && allowedOrigins.includes(origin)) {
-        res.header('Access-Control-Allow-Origin', origin);
-    } else if (!origin) {
-        res.header('Access-Control-Allow-Origin', '*');
-    } else {
-        // default to first allowed origin to avoid blocking proxies; override in production via env
-        res.header('Access-Control-Allow-Origin', allowedOrigins[0] || '*');
-    }
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
-    if (req.method === 'OPTIONS') return res.sendStatus(200);
-    next();
-});
-
-app.use(express.json());
-
-// Request logger (assigns short requestId and logs basic request info)
+app.use(securityHeadersMiddleware);
 app.use(requestLogger);
-// Display trace id and timing for each request
 app.use(idDisplayer);
+app.use(httpsEnforcementMiddleware);
+app.use(requestTimeoutMiddleware);
 
-// Initialize server with database connection
+// Single, authoritative environment-specific CORS policy (no wildcard *.github.io or '*' fallback)
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      if (!origin) return callback(null, true);
+      if (allowedOriginsSet.has(origin)) return callback(null, true);
+      const corsErr = new Error('Origin is not permitted by CORS policy');
+      corsErr.status = 403;
+      corsErr.code = 'CORS_ORIGIN_DENIED';
+      return callback(corsErr);
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Idempotency-Key'],
+    exposedHeaders: ['X-Request-Id', 'X-Trace-Id', 'X-Total-Count', 'X-RateLimit-Limit', 'X-RateLimit-Remaining', 'Retry-After'],
+  }),
+);
+
+// Public infrastructure liveness & readiness probes (before rate limiting & auth)
+app.use('/health', createHealthRouter({ sequelize, getServerState: () => serverState }));
+
+app.use(apiRateLimiter);
+app.use(express.json({ limit: config.server.bodyLimit }));
+
+let httpServer = null;
+let moduleContext = null;
+
+const gracefulShutdown = async (signal) => {
+  if (serverState.shuttingDown) return;
+  serverState.shuttingDown = true;
+  logger.info(`Received ${signal}. Starting graceful shutdown...`);
+
+  const forceExitTimer = setTimeout(() => {
+    logger.error('Graceful shutdown timed out; forcing exit.');
+    process.exit(1);
+  }, config.server.shutdownTimeoutMs);
+  if (typeof forceExitTimer.unref === 'function') {
+    forceExitTimer.unref();
+  }
+
+  try {
+    const reportingService = moduleContext?.getService?.('reporting-print');
+    reportingService?.stopScheduledJobs?.();
+
+    if (httpServer) {
+      await new Promise((resolve) => {
+        httpServer.close(() => resolve());
+      });
+      logger.info('HTTP server closed cleanly.');
+    }
+
+    await sequelize.close();
+    logger.info('PostgreSQL connection pool closed cleanly.');
+    clearTimeout(forceExitTimer);
+    process.exit(0);
+  } catch (err) {
+    logger.error('Error during graceful shutdown', { error: err });
+    process.exit(1);
+  }
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 const initializeServer = async () => {
-    try {
-        // Test database connection
-        const isConnected = await testConnection();
-        if (!isConnected) {
-            throw new Error('Database connection failed');
-        }
+  try {
+    if (config.validation.warnings.length > 0) {
+      for (const warning of config.validation.warnings) {
+        logger.warn(`[ConfigWarning] ${warning}`);
+      }
+    }
 
-        // Sync database models
-        await sequelize.sync({ force: false });
-        // await sequelize.sync({ force: false,alter: true });
-        // await sequelize.sync({ alter: true });
+    const isConnected = await testConnection();
+    if (!isConnected) {
+      throw new Error(`Database connection failed for mode="${config.env.mode}" (${config.db.maskedTarget})`);
+    }
 
-        console.log('Database models synchronized');
+    app.use(cacheMiddleware);
 
+    // Compose modular monolith modules before optional model sync
+    moduleContext = await composeModules(app, applicationModules, {
+      sequelize,
+      authMiddleware,
+    });
+    serverState.moduleMetadata = moduleContext.metadata;
 
+    if (config.db.autoSync) {
+      await sequelize.sync({ force: false });
+      logger.info('Database models synchronized (local auto-sync enabled)');
+    } else {
+      logger.info('Automatic model sync skipped (controlled migrations mode)');
+    }
 
+    logger.info(
+      `[ModuleRegistry] Enabled modules (${moduleContext.metadata.enabled.length}): ${moduleContext.metadata.enabled.join(', ')}`,
+    );
+    if (moduleContext.metadata.disabled.length > 0) {
+      logger.info(`[ModuleRegistry] Disabled modules: ${moduleContext.metadata.disabled.join(', ')}`);
+    }
 
+    // Unknown route 404 handler
+    app.use((req, res) => {
+      res.status(404).json({
+        success: false,
+        code: 'ROUTE_NOT_FOUND',
+        message: `Route not found: ${req.method} ${req.originalUrl}`,
+        traceId: req.traceId || req.requestId || 'no-trace',
+      });
+    });
 
-
-
-        // Global cache middleware for GET endpoints (caches responses)
-        app.use(cacheMiddleware);
-
-        // Routes
-        app.use("/users", userRouter);
-        app.use("/material", matRouter);
-        app.use("/product", productRouter);
-        app.use("/stock", stockRouter);
-        app.use("/sales", saleRouter);
-        app.use("/bills", billRouter);
-        app.use("/customer", customerRouter);
-        app.use("/vendor", vendorRouter);
-        app.use("/conversion", conversionRouter);
-        app.use("/production", productionRouter);
-        app.use("/stock-current", stockCurrentRouter);
-        app.use("/print", printTemplateRouter);
-        app.use("/inventory-transaction", inventoryTransactionRouter);
-        app.use('/inventory', currentInventoryRouter);
-        // ... other routes
-
-    // Error logger middleware: log error with traceId then forward to global handler
     app.use(errorLogger);
 
-        // Global error handler - ensures a consistent error response and includes traceId for correlation
-        app.use((err, req, res, next) => {
-            const traceId = req?.traceId || req?.requestId || 'no-trace';
-            console.error(`[GlobalError][${traceId}]`, err?.stack || err);
-            res.status(500).json({
-                success: false,
-                message: 'Internal Server Error',
-                traceId,
-                error: process.env.NODE_ENV === 'development' ? String(err?.message || err) : undefined
-            });
-        });
+    // Production-safe global error handler (never leaks secrets or stack traces)
+    app.use((err, req, res, next) => {
+      const traceId = req?.traceId || req?.requestId || 'no-trace';
+      const status = Number(err?.status) || 500;
+      const isClientError = status >= 400 && status < 500;
 
-        // Start server
-        app.listen(PORT, () => {
-            console.log(`Server running on http://localhost:${PORT}`);
-            
-            // Initialize Cron Jobs
-            if (process.env.ENABLE_CRON_JOBS !== 'false') {
-                initMonthlySummaryCron();
-            }
-        });
+      res.status(status).json({
+        success: false,
+        ...(err?.code ? { code: err.code } : {}),
+        message: isClientError ? err.message : 'Internal Server Error',
+        traceId,
+        ...(!config.env.isStrictSecurity && !isClientError
+          ? { error: String(err?.message || err) }
+          : {}),
+      });
+    });
 
-    } catch (error) {
-        console.error('Server initialization failed:', error);
-        process.exit(1);
-    }
+    serverState.initialized = true;
+
+    httpServer = app.listen(config.server.port, config.server.host, () => {
+      logger.info(
+        `IMS Backend listening on http://${config.server.host === '0.0.0.0' ? 'localhost' : config.server.host}:${config.server.port} [mode=${config.env.mode}, nodeEnv=${config.env.nodeEnv}]`,
+      );
+      const reportingService = moduleContext.getService('reporting-print');
+      reportingService?.startScheduledJobs?.();
+    });
+  } catch (error) {
+    logger.error('Server initialization failed', { error });
+    process.exit(1);
+  }
 };
 
 initializeServer();
