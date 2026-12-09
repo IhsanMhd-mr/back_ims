@@ -81,8 +81,51 @@ export const parseOriginList = (raw) => {
 };
 
 export const isLocalHostName = (hostname) => {
-  const h = String(hostname || '').trim().toLowerCase();
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0';
+};
+
+export const resolveHostLocation = (hostOrUrl) => {
+  if (!hostOrUrl) return 'unverified';
+  const raw = String(hostOrUrl).trim();
+  if (!raw) return 'unverified';
+  try {
+    const parsed = /^https?:\/\//i.test(raw) ? new URL(raw) : new URL(`http://${raw}`);
+    if (!parsed.hostname || parsed.hostname === '0.0.0.0') return 'unverified';
+    return isLocalHostName(parsed.hostname) ? 'local' : 'hosted';
+  } catch {
+    return 'unverified';
+  }
+};
+
+export const resolveTrustedBackendLocation = ({ explicitLocation, bindHost }) => {
+  if (explicitLocation) {
+    const normalized = String(explicitLocation).trim().toLowerCase();
+    if (normalized === 'local' || normalized === 'hosted') {
+      return normalized;
+    }
+  }
+  const cleanBind = String(bindHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (cleanBind === 'localhost' || cleanBind === '127.0.0.1' || cleanBind === '::1') {
+    return 'local';
+  }
+  return 'unverified';
+};
+
+export const resolveDatabaseLocation = (dbConfig) => {
+  if (!dbConfig) return 'unverified';
+  if (dbConfig.connectionMode === 'url') {
+    if (!dbConfig.url) return 'unverified';
+    try {
+      const parsed = new URL(dbConfig.url);
+      if (!parsed.hostname) return 'unverified';
+      return isLocalHostName(parsed.hostname) ? 'local' : 'hosted';
+    } catch {
+      return 'unverified';
+    }
+  }
+  if (!dbConfig.host || String(dbConfig.host).trim() === '0.0.0.0') return 'unverified';
+  return isLocalHostName(dbConfig.host) ? 'local' : 'hosted';
 };
 
 export const maskDatabaseTarget = (dbConfig) => {
@@ -112,6 +155,7 @@ export const maskDatabaseTarget = (dbConfig) => {
  */
 export function loadEnvironmentFiles(envObj = process.env) {
   const loadedFiles = [];
+  const missingModeFiles = [];
   const explicitFile = envObj.IMS_ENV_FILE ? path.resolve(BACKEND_ROOT, envObj.IMS_ENV_FILE) : null;
 
   if (explicitFile) {
@@ -120,35 +164,49 @@ export function loadEnvironmentFiles(envObj = process.env) {
     }
     dotenv.config({ path: explicitFile, processEnv: envObj, override: false });
     loadedFiles.push(explicitFile);
-  } else if (envObj.IMS_ENV) {
-    const modeCandidate = path.join(BACKEND_ROOT, `.env.${String(envObj.IMS_ENV).trim().toLowerCase()}`);
+    return { loadedFiles, missingModeFiles };
+  }
+
+  const rawRequestedMode = String(envObj.IMS_ENV || '').trim().toLowerCase();
+
+  if (rawRequestedMode && rawRequestedMode !== 'local') {
+    // Non-local modes NEVER load back_ims/.env silently. Only .env.<mode> or platform env vars apply.
+    const modeCandidate = path.join(BACKEND_ROOT, `.env.${rawRequestedMode}`);
     if (fs.existsSync(modeCandidate)) {
       dotenv.config({ path: modeCandidate, processEnv: envObj, override: false });
       loadedFiles.push(modeCandidate);
+    } else {
+      missingModeFiles.push(`.env.${rawRequestedMode}`);
     }
+    return { loadedFiles, missingModeFiles };
+  }
+
+  // Local mode (or unspecified mode when not running in production / cloud DB)
+  const isImplicitNonLocal = envObj.NODE_ENV === 'production' || Boolean(envObj.DATABASE_URL);
+  if (!rawRequestedMode && isImplicitNonLocal) {
+    return { loadedFiles, missingModeFiles };
+  }
+
+  const localOverridePath = path.join(BACKEND_ROOT, '.env.local');
+  if (fs.existsSync(localOverridePath)) {
+    dotenv.config({ path: localOverridePath, processEnv: envObj, override: false });
+    loadedFiles.push(localOverridePath);
   }
 
   const baseEnvPath = path.join(BACKEND_ROOT, '.env');
-  // Only fall back to base .env in local mode or when no mode-specific file was loaded
-  const requestedMode = String(envObj.IMS_ENV || '').trim().toLowerCase();
-  if ((!requestedMode || requestedMode === 'local' || loadedFiles.length === 0) && fs.existsSync(baseEnvPath)) {
-    // Wait: if user selected IMS_ENV=cloud-db via CLI without .env.cloud-db, loading base .env
-    // could inject local DB_NAME/DB_USER, which is fine ONLY because cloud-db mode strictly ignores
-    // discrete DB_* unless DATABASE_URL is provided! Still, only load base .env when no explicit env file was given.
-    if (!explicitFile) {
-      dotenv.config({ path: baseEnvPath, processEnv: envObj, override: false });
-      loadedFiles.push(baseEnvPath);
-    }
+  if (fs.existsSync(baseEnvPath)) {
+    dotenv.config({ path: baseEnvPath, processEnv: envObj, override: false });
+    loadedFiles.push(baseEnvPath);
   }
 
-  return loadedFiles;
+  return { loadedFiles, missingModeFiles };
 }
 
 /**
  * Build and validate the centralized backend configuration from an env map.
  * Pure & testable: pass a custom `rawEnv` object to test any of the 5 modes without mutating process.env.
  */
-export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [] } = {}) {
+export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [], missingModeFiles = [] } = {}) {
   const errors = [];
   const warnings = [];
 
@@ -293,6 +351,13 @@ export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [] } = 
     }
   }
 
+  const rawBackendLocation = String(rawEnv.BACKEND_LOCATION || '').trim().toLowerCase();
+  if (rawBackendLocation && !['local', 'hosted'].includes(rawBackendLocation)) {
+    errors.push(
+      `Invalid BACKEND_LOCATION="${rawEnv.BACKEND_LOCATION}". Expected "local" or "hosted" (or omit to derive from loopback HOST or report "unverified").`,
+    );
+  }
+
   const port = parseInteger(rawEnv.PORT, 3000, { min: 1, max: 65535 });
   const trustProxy = parseBoolean(rawEnv.TRUST_PROXY, HOSTED_BACKEND_MODES.has(mode));
   const enforceHttps = parseBoolean(rawEnv.ENFORCE_HTTPS, STRICT_SECURITY_MODES.has(mode));
@@ -301,6 +366,12 @@ export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [] } = 
     .split(',')
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
+
+  if (errors.length > 0 && missingModeFiles.length > 0) {
+    warnings.push(
+      `Profile file ${missingModeFiles.join(', ')} was not found in back_ims/ (local .env is intentionally ignored in IMS_ENV="${mode}"). Provide environment variables directly or create back_ims/${missingModeFiles[0]}.`,
+    );
+  }
 
   const config = {
     env: {
@@ -314,6 +385,7 @@ export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [] } = 
       isStrictSecurity: STRICT_SECURITY_MODES.has(mode),
       requiresCloudDb,
       loadedFiles,
+      missingModeFiles,
     },
     server: {
       port,
@@ -381,12 +453,17 @@ export function buildBackendConfig(rawEnv = process.env, { loadedFiles = [] } = 
     },
   };
 
+  config.db.location = resolveDatabaseLocation(config.db);
   config.db.maskedTarget = maskDatabaseTarget(config.db);
+  config.server.location = resolveTrustedBackendLocation({
+    explicitLocation: rawBackendLocation,
+    bindHost: config.server.host,
+  });
   return Object.freeze(config);
 }
 
-const loadedFiles = loadEnvironmentFiles(process.env);
-export const config = buildBackendConfig(process.env, { loadedFiles });
+const envLoadResult = loadEnvironmentFiles(process.env);
+export const config = buildBackendConfig(process.env, envLoadResult);
 
 export function assertValidBackendConfig(cfg = config) {
   if (!cfg.validation.valid) {

@@ -67,3 +67,18 @@ src/temp/
 *.njsproj
 *.sln
 .vercel
+
+# Additional database dumps, local DB binaries & runtime artifacts
+*.sql
+*.sqlite
+*.sqlite3
+*.db
+pgdata/
+postgres-data/
+
+# Desktop packaging / installer artifacts (future)
+out/
+release/
+*.exe
+*.msi
+*.asar

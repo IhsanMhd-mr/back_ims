@@ -40,6 +40,11 @@ Copy-Item frontend-2\.env.production.example frontend-2\.env.production
 
 Never place database passwords, `JWT_SECRET`, or provider deploy hooks in `VITE_*` variables.
 
+### Topology Verification & Environment Selector
+- **`BACKEND_LOCATION`** (`local` | `hosted`): Declares physical backend infrastructure location. `back_ims/src/config/env.js` resolves `backendLocation` using: (1) explicit `BACKEND_LOCATION`, (2) loopback `HOST` (`127.0.0.1` / `localhost` / `::1`), or (3) `'unverified'`. `PUBLIC_API_URL` and request `Host` / `X-Forwarded-Host` headers are never used to infer physical location.
+- **`databaseLocation`**: Independently resolved from `DATABASE_URL` / `DB_HOST` (`local` vs `hosted`) and reported in `/health/live` and `/health/ready` (`topology.backendLocation`, `topology.databaseLocation`).
+- **`VITE_ALLOW_ENV_SELECTOR`**: Controls `<EnvironmentSelector />` (`frontend-2/src/components/environment-selector/`) in the header and login page. It separates **Currently Active** runtime status from **Selected Target** restart/deployment instructions, never rewrites runtime API URLs in `localStorage`, and locks automatically if either frontend or backend identifies as `production`.
+
 ---
 
 ## 3. Running and Building Each Mode

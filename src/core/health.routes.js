@@ -3,6 +3,15 @@ import config from '../config/env.js';
 import { checkDatabaseHealth } from '../config/db.js';
 import { getMigrationStatusSummary } from '../scripts/db-migrate.js';
 
+function getTrustedTopology() {
+  // Never trust client-supplied Host / X-Forwarded-Host headers or PUBLIC_API_URL (which may be a tunnel).
+  // Location comes strictly from BACKEND_LOCATION or a loopback bind HOST, else "unverified".
+  return {
+    backendLocation: config.server.location || 'unverified',
+    databaseLocation: config.db.location || 'unverified',
+  };
+}
+
 export function createHealthRouter({ sequelize, getServerState }) {
   const router = express.Router();
 
@@ -13,6 +22,7 @@ export function createHealthRouter({ sequelize, getServerState }) {
       success: !state.shuttingDown,
       status: state.shuttingDown ? 'SHUTTING_DOWN' : 'LIVE',
       environment: config.env.mode,
+      topology: getTrustedTopology(),
       uptimeSeconds: Math.floor(process.uptime()),
       timestamp: new Date().toISOString(),
     });
@@ -69,10 +79,12 @@ export function createHealthRouter({ sequelize, getServerState }) {
       success: isReady,
       status: isReady ? 'READY' : 'NOT_READY',
       environment: config.env.mode,
+      topology: getTrustedTopology(),
       checks: {
         config: { valid: config.validation.valid },
         database: {
           connected: dbHealth.connected,
+          location: config.db.location || 'unverified',
           latencyMs: dbHealth.latencyMs,
           ...(dbHealth.errorCode ? { code: dbHealth.errorCode } : {}),
         },
