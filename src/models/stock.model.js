@@ -40,7 +40,7 @@ export const Stock = sequelize.define('Stock', {
         allowNull: true
     },
     cost: {
-        type: DataTypes.DECIMAL(12, 2),
+        type: DataTypes.DECIMAL(18, 4),
         allowNull: false,
         defaultValue: 0
     },
@@ -49,9 +49,13 @@ export const Stock = sequelize.define('Stock', {
         allowNull: true
     },
     qty: {
-        type: DataTypes.FLOAT,
+        type: DataTypes.DECIMAL(18, 4),
         allowNull: false,
-        defaultValue: 0
+        defaultValue: 0,
+        get() {
+            const raw = this.getDataValue('qty');
+            return raw === null || raw === undefined ? raw : Number(raw);
+        },
     },
     unit: {
         type: DataTypes.STRING,
@@ -75,7 +79,7 @@ export const Stock = sequelize.define('Stock', {
         allowNull: false,
         defaultValue: 'ADJUSTMENT',
         validate: {
-            isIn: [['PURCHASE','PRODUCTION', 'SALES', 'ADJUSTMENT', 'RETURN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'OPENING_STOCK', 'CONVERSION']]
+            isIn: [['PURCHASE','PRODUCTION', 'SALES', 'ADJUSTMENT', 'WASTAGE', 'RETURN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'OPENING_STOCK', 'CONVERSION']]
         },
         comment: 'Identifies the source/reason for the stock movement'
     },
@@ -92,6 +96,31 @@ export const Stock = sequelize.define('Stock', {
             '- the source batch row itself is never mutated. Null on rows not created this way ' +
             '(including all historical rows before this column existed).'
     },
+    // Optional bill lineage.  Only the original finalized SALES/OUT movement
+    // uses sales_effect=ORIGINAL; future returns/reversals can reference the
+    // same bill line with another effect without violating idempotency.
+    bill_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    item_sale_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+    },
+    sales_effect: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+    inventory_transaction_id: { type: DataTypes.INTEGER, allowNull: true },
+    inventory_transaction_line_id: { type: DataTypes.INTEGER, allowNull: true },
+    conversion_record_id: { type: DataTypes.INTEGER, allowNull: true },
+    conversion_movement_slot: { type: DataTypes.STRING(128), allowNull: true },
+    // Sales-refund lineage (columns added by 20261208_011); unique per restock event.
+    sales_refund_id: { type: DataTypes.INTEGER, allowNull: true },
+    sales_refund_line_id: { type: DataTypes.INTEGER, allowNull: true },
+    sales_refund_event_id: { type: DataTypes.INTEGER, allowNull: true },
+    reversal_of_stock_id: { type: DataTypes.INTEGER, allowNull: true },
+    entry_kind: { type: DataTypes.STRING(32), allowNull: true, defaultValue: 'ORIGINAL' },
     status: {
         type: DataTypes.STRING,
         allowNull: false,
@@ -128,7 +157,7 @@ export const Stock = sequelize.define('Stock', {
 
 // Utility function to refresh current quantity for a single item (item_type + fk_id)
 // This maintains a running total of quantities, making calculations simpler for various future needs
-export const refreshCurrentValue = async (instanceOrInfo) => {
+export const refreshCurrentValue = async (instanceOrInfo, options = {}) => {
     try {
         // instanceOrInfo may be a model instance or a simple { item_type, fk_id }
         const itemType = instanceOrInfo.item_type || (instanceOrInfo instanceof Object && instanceOrInfo.item_type) || null;
@@ -148,11 +177,11 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
                 MAX(item_name) AS item_name,
                 MAX(unit) AS unit,
                 MAX(date) AS last_movement_date,
-                (SELECT cost FROM stock_records WHERE item_type = :itemType AND fk_id = :fk AND status = 'ACTIVE' ORDER BY date DESC, id DESC LIMIT 1) AS last_cost
+                (SELECT cost FROM stock_records WHERE item_type = :itemType AND fk_id = :fk AND status = 'ACTIVE' AND "deletedAt" IS NULL ORDER BY date DESC, id DESC LIMIT 1) AS last_cost
             FROM stock_records
-            WHERE status = 'ACTIVE' AND item_type = :itemType AND fk_id = :fk
+            WHERE status = 'ACTIVE' AND "deletedAt" IS NULL AND item_type = :itemType AND fk_id = :fk
         `;
-        const rows = await sequelize.query(sql, { replacements: { itemType, fk }, type: sequelize.QueryTypes.SELECT });
+        const rows = await sequelize.query(sql, { replacements: { itemType, fk }, type: sequelize.QueryTypes.SELECT, ...(options.transaction ? { transaction: options.transaction } : {}) });
         const row = Array.isArray(rows) && rows.length > 0 ? rows[0] : {};
         
         const currentQuantity = Number(row.current_quantity || 0);
@@ -191,7 +220,8 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
                 unit, 
                 lastDate: lastMovementDate,
                 lastCost 
-            } 
+            },
+            ...(options.transaction ? { transaction: options.transaction } : {})
         });
         
         console.log(`[refreshCurrentValue] Updated ${itemType}:${fk} → ${currentQuantity} ${unit || ''}`);
@@ -203,7 +233,7 @@ export const refreshCurrentValue = async (instanceOrInfo) => {
 };
 
 // Utility function to refresh current values for multiple items
-export const refreshCurrentValueBulk = async (instances) => {
+export const refreshCurrentValueBulk = async (instances, options = {}) => {
     try {
         if (!Array.isArray(instances) || instances.length === 0) {
             console.warn('[refreshCurrentValueBulk] No instances provided');
@@ -221,7 +251,7 @@ export const refreshCurrentValueBulk = async (instances) => {
         // Refresh each unique item
         const results = [];
         for (const v of unique.values()) {
-            const value = await refreshCurrentValue(v);
+            const value = await refreshCurrentValue(v, options);
             results.push({ item_type: v.item_type, fk_id: v.fk_id, current_value: value });
         }
         

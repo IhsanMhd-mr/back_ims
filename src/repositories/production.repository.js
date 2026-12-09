@@ -5,6 +5,7 @@ import { refreshCurrentValueBulk } from '../models/stock.model.js';
 import ConversionRepo from './conversion.repository.js';
 import { Op } from 'sequelize';
 import { consumeFIFO, produceStock } from '../services/stockMovement.service.js';
+import { lockAndValidateInventoryMovements, resolveProductMovementReferences } from '../services/productInventory.service.js';
 
 /**
  * Production Repository
@@ -77,7 +78,7 @@ const ProductionRepo = {
         // Aggregate inputs (materials)
         for (const input of inputs) {
           const requiredQty = input.qty * actualQuantity;
-          const key = `${input.sku}_${input.item_type}`;
+          const key = `${String(input.item_type || '').toUpperCase()}:${input.fk_id || input.variant_id || input.sku}`;
 
           if (!materialRequirements[key]) {
             materialRequirements[key] = {
@@ -96,7 +97,7 @@ const ProductionRepo = {
         // Aggregate outputs (products)
         for (const output of outputs) {
           const producedQty = output.qty * actualQuantity;
-          const key = `${output.sku}_${output.item_type}`;
+          const key = `${String(output.item_type || '').toUpperCase()}:${output.fk_id || output.variant_id || output.sku}`;
 
           if (!productOutputs[key]) {
             productOutputs[key] = {
@@ -128,7 +129,8 @@ const ProductionRepo = {
         const material = materialRequirements[key];
         const stockResult = await ConversionRepo.getStockBySku(
           material.sku,
-          material.item_type
+          material.item_type,
+          { fk_id: material.fk_id, variant_id: material.variant_id }
         );
 
         const available = stockResult.success ? stockResult.available_qty : 0;
@@ -144,6 +146,8 @@ const ProductionRepo = {
           item_type: material.item_type,
           item_name: material.item_name,
           unit: material.unit,
+          fk_id: material.fk_id,
+          variant_id: material.variant_id,
           required: material.qty,
           available,
           shortage,
@@ -217,6 +221,31 @@ const ProductionRepo = {
         .toUpperCase()}`;
       const batchNumber = productionRef;
 
+      const resolvedMovements = await resolveProductMovementReferences([
+        ...requirements.data.materials.map((m, index) => ({
+          sku: m.sku,
+          item_type: m.item_type,
+          item_name: m.item_name,
+          unit: m.unit,
+          qty: m.required,
+          fk_id: m.fk_id,
+          variant_id: m.variant_id,
+          movement_type: 'OUT',
+          __role: 'input',
+          __index: index,
+        })),
+        ...requirements.data.products.map((line, index) => ({
+          ...line,
+          movement_type: 'IN',
+          __role: 'output',
+          __index: index,
+        })),
+      ], t);
+      await lockAndValidateInventoryMovements(resolvedMovements, t);
+      const resolvedMaterialInputs = resolvedMovements.filter((m) => m.__role === 'input');
+      const resolvedProductOutputs = resolvedMovements.filter((m) => m.__role === 'output');
+      requirements.data.materials = resolvedMaterialInputs.map((m) => ({ ...m, required: m.qty }));
+
       // Step 2: Deduct materials (create OUT movements) — FIFO consume,
       // shared with Conversion's execute path, see stockMovement.service.js.
       // NOTE: requirements.data.materials (built in calculateRequirements'
@@ -243,7 +272,7 @@ const ProductionRepo = {
       );
 
       // Step 3: Add products (create IN movements)
-      const { inMovements } = await produceStock(requirements.data.products, {
+      const { inMovements } = await produceStock(resolvedProductOutputs, {
         transaction: t,
         batchNumber,
         source: 'PRODUCTION',
@@ -297,7 +326,7 @@ const ProductionRepo = {
 
       // Refresh current values (async, non-blocking)
       const allMovements = [...outMovements, ...inMovements];
-      refreshCurrentValueBulk(allMovements).catch((err) =>
+      await refreshCurrentValueBulk(allMovements).catch((err) =>
         console.error('Refresh error:', err)
       );
 

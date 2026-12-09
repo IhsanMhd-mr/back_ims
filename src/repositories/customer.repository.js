@@ -1,3 +1,4 @@
+import { Op } from "sequelize";
 import { Customer } from "../models/customer.model.js";
 import sequelize from "../config/db.js";
 
@@ -16,7 +17,12 @@ const CustomerRepo = {
         const nextId = last ? last.id + 1 : 1;
         unique_id = `CUST${String(nextId).padStart(4, '0')}`;
       
-      const toCreate = { ...payload, unique_id };
+      const toCreate = {
+        ...payload,
+        unique_id,
+        contact_no: payload.contact_no ?? payload.contact ?? null,
+        remarks: payload.remarks ?? payload.notes ?? null,
+      };
       const result = await Customer.create(toCreate);
       return { success: true, data: result, message: 'Customer created' };
     } catch (error) {
@@ -55,13 +61,24 @@ const CustomerRepo = {
     }
   },
 
-  // Simplified list for dropdowns - returns just essential fields
-  getAllSimplified: async () => {
+  // Simplified list for dropdowns and customer search (supports name, contact_no, unique_id)
+  getAllSimplified: async ({ q = '' } = {}) => {
     try {
+      const cleanQ = String(q || '').trim();
+      const where = { status: 'ACTIVE' };
+      if (cleanQ) {
+        const escaped = cleanQ.replace(/[\\%_]/g, '\\$&');
+        where[Op.or] = [
+          { company_name: { [Op.iLike]: `%${escaped}%` } },
+          { contact_no: { [Op.iLike]: `%${escaped}%` } },
+          { unique_id: { [Op.iLike]: `%${escaped}%` } },
+        ];
+      }
       const data = await Customer.findAll({
         attributes: ['id', 'unique_id', 'company_name', 'contact_no'],
-        where: { status: 'ACTIVE' },
-        order: [['company_name', 'ASC']]
+        where,
+        order: [['company_name', 'ASC']],
+        ...(cleanQ ? { limit: 50 } : {}),
       });
       return { success: true, data };
     } catch (error) {
@@ -83,7 +100,12 @@ const CustomerRepo = {
     try {
       const cust = await Customer.findByPk(id);
       if (!cust) return { success: false, message: 'Customer not found' };
-      await cust.update(updateData);
+      const normalizedUpdate = {
+        ...updateData,
+        ...(updateData.contact !== undefined && updateData.contact_no === undefined ? { contact_no: updateData.contact } : {}),
+        ...(updateData.notes !== undefined && updateData.remarks === undefined ? { remarks: updateData.notes } : {}),
+      };
+      await cust.update(normalizedUpdate);
       return { success: true, data: cust, message: 'Customer updated' };
     } catch (error) {
       return { success: false, message: error?.message };

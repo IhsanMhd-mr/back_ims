@@ -2,28 +2,197 @@ import StockRepo from '../repositories/stock.repository.js';
 import { Stock, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { Op } from 'sequelize';
 import { ItemSale } from '../models/item-sale.model.js';
+import { lockAndValidateInventoryMovements } from '../services/productInventory.service.js';
+import InventoryCoreService from '../modules/inventory-core/inventoryCore.service.js';
+import IdempotencyService from '../core/idempotency.service.js';
+import { parseUserQty3, roundUnitCost } from '../core/precision.js';
 
 const StockController = {
     create: async (req, res) => {
+        const t = await Stock.sequelize.transaction();
         try {
             const payload = req.body || {};
-            const result = await StockRepo.createStockEntry(payload);
-            if (result.success) return res.status(201).json(result);
-            return res.status(400).json(result);
+            const entry = { ...payload, item_type: String(payload.item_type || 'PRODUCT').toUpperCase() };
+            if (String(entry.source || '').toUpperCase() === 'OPENING_STOCK') {
+                const err = new Error('Initial stock must be recorded via POST /stock/opening');
+                err.status = 400;
+                err.code = 'USE_OPENING_STOCK_ENDPOINT';
+                throw err;
+            }
+            if (entry.qty !== undefined) {
+                entry.qty = parseUserQty3(entry.qty, 'qty', { allowZero: false });
+            }
+            entry.fk_id = Number(entry.fk_id || entry.material_id || entry.product_id || 0);
+            if (!entry.fk_id) throw new Error('Stock entry requires fk_id, product_id, or material_id');
+            entry.createdBy = req.user?.id ?? entry.createdBy ?? null;
+            await lockAndValidateInventoryMovements([entry], t);
+            const created = await Stock.create(entry, { transaction: t });
+            await t.commit();
+            await refreshCurrentValueBulk([created]).catch((error) => console.error('Refresh error:', error));
+            return res.status(201).json({ success: true, data: created, message: 'Stock created successfully' });
         } catch (err) {
-            return res.status(500).json({ success: false, message: err.message });
+            if (!t.finished) await t.rollback();
+            return res.status(err.status || 500).json({ success: false, message: err.message, code: err.code, details: err.details });
         }
     },
 
-    // Bulk create multiple stock entries with validation and variant->product resolution
-    // Accepts either: an array body, { items: [...] }, or a GRN-like payload { type, supplier, grn_date, lines: [...] }
+    /**
+     * POST /stock/opening — One-time Initial Stock entry (ADMIN / SUPER_ADMIN only).
+     * Idempotent, row-locked via InventoryCoreService.lockCatalogIdentities,
+     * and guarded against any prior active ledger movements or duplicate OPENING_STOCK.
+     */
+    createOpeningStock: async (req, res) => {
+        const idempotencyKey = String(req.get('Idempotency-Key') || req.body?.idempotency_key || '').trim();
+        if (!idempotencyKey) {
+            return res.status(400).json({
+                success: false,
+                code: 'IDEMPOTENCY_KEY_REQUIRED',
+                message: 'Idempotency-Key header is required for initial stock entry',
+            });
+        }
+
+        const t = await Stock.sequelize.transaction();
+        try {
+            const body = req.body || {};
+            const itemType = String(body.item_type || 'MATERIAL').toUpperCase();
+            if (!['MATERIAL', 'PRODUCT'].includes(itemType)) {
+                const err = new Error('item_type must be MATERIAL or PRODUCT');
+                err.status = 400;
+                err.code = 'INVALID_ITEM_TYPE';
+                throw err;
+            }
+            const fkId = Number(body.fk_id || body.material_id || body.product_id || 0);
+            if (!Number.isInteger(fkId) || fkId <= 0) {
+                const err = new Error('A valid fk_id is required');
+                err.status = 400;
+                err.code = 'INVALID_ITEM_ID';
+                throw err;
+            }
+            const qty = parseUserQty3(body.qty ?? body.quantity, 'Initial quantity', { allowZero: false });
+            const canonicalPayload = {
+                item_type: itemType,
+                fk_id: fkId,
+                qty,
+                unit_cost: body.unit_cost != null && String(body.unit_cost).trim() !== '' ? roundUnitCost(body.unit_cost) : null,
+                date: body.date ? String(body.date).slice(0, 10) : null,
+                batch_number: body.batch_number ? String(body.batch_number).trim() : null,
+            };
+
+            const preReplay = await IdempotencyService.findReplay({
+                operation: 'OPENING_STOCK',
+                idempotencyKey,
+                payload: canonicalPayload,
+                transaction: t,
+            });
+            if (preReplay) {
+                const existing = await Stock.findByPk(preReplay.reference_id, { transaction: t });
+                await t.commit();
+                return res.status(200).json({ success: true, replayed: true, data: existing, message: 'Initial stock replayed from idempotency key' });
+            }
+
+            const { materials, products } = await InventoryCoreService.lockCatalogIdentities(
+                [{ item_type: itemType, fk_id: fkId }],
+                t,
+            );
+            const catalogItem = itemType === 'MATERIAL' ? materials[0] : products[0];
+
+            const postReplay = await IdempotencyService.findReplay({
+                operation: 'OPENING_STOCK',
+                idempotencyKey,
+                payload: canonicalPayload,
+                transaction: t,
+            });
+            if (postReplay) {
+                const existing = await Stock.findByPk(postReplay.reference_id, { transaction: t });
+                await t.commit();
+                return res.status(200).json({ success: true, replayed: true, data: existing, message: 'Initial stock replayed from idempotency key' });
+            }
+
+            const existingOpening = await Stock.findOne({
+                where: { item_type: itemType, fk_id: fkId, source: 'OPENING_STOCK', status: 'ACTIVE' },
+                transaction: t,
+            });
+            if (existingOpening) {
+                const err = new Error('Initial stock has already been recorded for this item.');
+                err.status = 409;
+                err.code = 'OPENING_STOCK_ALREADY_EXISTS';
+                throw err;
+            }
+
+            const priorMovementCount = await Stock.count({
+                where: { item_type: itemType, fk_id: fkId, status: 'ACTIVE' },
+                transaction: t,
+            });
+            if (priorMovementCount > 0) {
+                const err = new Error('This item already has active stock movements. Use GRN or Stock Adjustment for subsequent changes.');
+                err.status = 409;
+                err.code = 'ITEM_ALREADY_HAS_LEDGER_MOVEMENTS';
+                throw err;
+            }
+
+            const resolvedCost = canonicalPayload.unit_cost !== null
+                ? canonicalPayload.unit_cost
+                : roundUnitCost(catalogItem?.cost || 0);
+            const dateStr = canonicalPayload.date || new Date().toISOString().slice(0, 10);
+
+            const created = await Stock.create({
+                item_type: itemType,
+                fk_id: fkId,
+                sku: catalogItem.sku,
+                variant_id: catalogItem.variant_id,
+                item_name: catalogItem.name,
+                batch_number: canonicalPayload.batch_number || `OPEN-${catalogItem.variant_id}`,
+                description: body.description ? String(body.description).trim() : `Initial opening stock for ${catalogItem.variant_id}`,
+                cost: resolvedCost,
+                date: dateStr,
+                qty,
+                unit: catalogItem.unit || 'pcs',
+                movement_type: 'IN',
+                source: 'OPENING_STOCK',
+                entry_kind: 'ORIGINAL',
+                status: 'ACTIVE',
+                approver_id: req.user?.id ?? null,
+                createdBy: req.user?.id ?? null,
+            }, { transaction: t });
+
+            await IdempotencyService.record({
+                operation: 'OPENING_STOCK',
+                idempotencyKey,
+                payload: canonicalPayload,
+                referenceType: 'STOCK',
+                referenceId: created.id,
+                transaction: t,
+            });
+
+            await t.commit();
+            await refreshCurrentValueBulk([created]).catch((error) => console.error('Refresh error:', error));
+            return res.status(201).json({ success: true, replayed: false, data: created, message: 'Initial stock recorded successfully' });
+        } catch (err) {
+            if (!t.finished) await t.rollback();
+            if (err?.name === 'SequelizeUniqueConstraintError') {
+                return res.status(409).json({
+                    success: false,
+                    code: 'OPENING_STOCK_ALREADY_EXISTS',
+                    message: 'Initial stock has already been recorded for this item.',
+                });
+            }
+            return res.status(err.status || 500).json({ success: false, message: err.message, code: err.code, details: err.details });
+        }
+    },
+
+    // Bulk create multiple stock entries with validation and variant->material/product resolution
+    // Accepts either: an array body, { items: [...] }, or a GRN payload { type: 'grn', supplier, grn_date, lines: [...] }
     bulkCreate: async (req, res) => {
         try {
-            const payload = req.body || {};
-            payload.type = (payload.type || 'GRN').toUpperCase();
+            const rawBody = req.body || {};
+            const isArrayBody = Array.isArray(rawBody);
+            const payload = isArrayBody ? { items: rawBody } : { ...rawBody };
+            const normalizedPayloadType = payload.type ? String(payload.type).toUpperCase() : null;
+            const isGrnPayload = !isArrayBody && (normalizedPayloadType === 'GRN' || Array.isArray(payload.lines));
+
             // Normalize item list from payload
             let items = [];
-            if (Array.isArray(payload)) items = payload;
+            if (isArrayBody) items = rawBody;
             else if (Array.isArray(payload.items)) items = payload.items;
             else if (Array.isArray(payload.lines)) items = payload.lines;
 
@@ -41,56 +210,81 @@ const StockController = {
                     if (it.purchase_cost != null && it.cost == null) it.cost = it.purchase_cost;
                     if (it.batch_no != null && it.batch_number == null) it.batch_number = it.batch_no;
 
-                    // Item type
-                    it.item_type = (it.item_type || 'PRODUCT').toUpperCase();
+                    // Item type: GRN payloads default to MATERIAL but allow both MATERIAL and PRODUCT
+                    it.item_type = String(it.item_type || (isGrnPayload ? 'MATERIAL' : 'PRODUCT')).toUpperCase();
                     if (!['PRODUCT', 'MATERIAL'].includes(it.item_type))
                         throw new Error(`Invalid item_type: ${it.item_type}`);
+                    if (String(it.source || '').toUpperCase() === 'OPENING_STOCK') {
+                        const openErr = new Error('Initial stock must be recorded via POST /stock/opening');
+                        openErr.status = 400;
+                        openErr.code = 'USE_OPENING_STOCK_ENDPOINT';
+                        throw openErr;
+                    }
+
                     // Select Model
                     const Model = it.item_type === 'MATERIAL'
                         ? Stock.sequelize.models.Material
                         : Stock.sequelize.models.Product;
 
-                    let fk_id = it.fk_id || it.product_id || null;
+                    let fk_id = Number(it.fk_id || it.material_id || it.product_id) || null;
                     let record = null;
-                    let item_name = null;
+                    let item_name = it.item_name || it.material_name || it.product_name || null;
+
+                    if (fk_id) {
+                        record = await Model.findByPk(fk_id, { transaction: t });
+                        if (record) {
+                            item_name = item_name || record.dataValues.name;
+                            if (!it.unit) it.unit = record.dataValues.unit;
+                            if (!it.variant_id) it.variant_id = record.dataValues.variant_id;
+                        }
+                    }
 
                     // 1) Resolve by VARIANT_ID
                     if (!fk_id && it.variant_id) {
                         record = await Model.findOne({ where: { variant_id: it.variant_id }, transaction: t });
                         if (record) {
                             fk_id = record.id;
-                            item_name = record.dataValues.name;
+                            item_name = item_name || record.dataValues.name;
+                            if (!it.unit) it.unit = record.dataValues.unit;
                         }
                     }
 
                     // 2) Resolve by SKU
-                    const skuValue = it.sku || it.product_sku || it.product_code;
+                    const skuValue =
+                        it.sku ||
+                        it.material_sku ||
+                        it.material_code ||
+                        it.product_sku ||
+                        it.product_code ||
+                        record?.dataValues?.sku;
                     if (!fk_id && skuValue) {
                         record = await Model.findOne({ where: { sku: skuValue }, transaction: t });
                         if (record) {
                             fk_id = record.id;
-                            item_name = record.dataValues.name;
+                            item_name = item_name || record.dataValues.name;
+                            if (!it.unit) it.unit = record.dataValues.unit;
+                            if (!it.variant_id) it.variant_id = record.dataValues.variant_id;
                         }
                     }
 
                     if (!fk_id)
                         throw new Error('Unable to resolve fk_id for item (sku/variant missing)');
 
-                    // Validate qty
-                    if (it.qty == null || isNaN(Number(it.qty)))
-                        throw new Error('qty is required and must be numeric');
-                    it.qty = Number(it.qty);
+                    // Validate qty (up to 3 decimal places for user entry)
+                    it.qty = parseUserQty3(it.qty, 'qty', { allowZero: false });
 
                     // Cost normalization
                     it.cost = it.cost != null && !isNaN(Number(it.cost)) ? Number(it.cost) : 0;
 
                     if (!skuValue)
-                        throw new Error('sku (or product_sku/product_code) required');
+                        throw new Error('sku (or material_sku/material_code) required');
 
                     // Description
                     if (!it.description) {
-                        if (it.product_name) it.description = it.product_name;
-                        else if (payload.type || payload.supplier) it.description = `${payload.type} ${payload.supplier || ''}`.trim();
+                        if (payload.description) it.description = String(payload.description);
+                        else if (it.material_name || it.product_name) it.description = it.material_name || it.product_name;
+                        else if (normalizedPayloadType || payload.supplier || payload.vendor)
+                            it.description = `${normalizedPayloadType || 'GRN'} ${payload.supplier || payload.vendor || ''}`.trim();
                     }
 
                     // Date normalization
@@ -116,23 +310,36 @@ const StockController = {
                     entry.fk_id = fk_id;
                     entry.item_type = it.item_type;
                     entry.item_name = item_name || 'Unknown Item';
+                    if (!entry.unit && it.unit) entry.unit = it.unit;
 
-                    // Movement defaults: both PRODUCT and MATERIAL default to PURCHASE
+                    const parsedCreatedBy = Number(it.createdBy ?? payload.createdBy);
+                    entry.createdBy = req.user?.id || (Number.isInteger(parsedCreatedBy) && parsedCreatedBy > 0 ? parsedCreatedBy : null);
+
+                    // Movement defaults
                     if (!entry.movement_type) entry.movement_type = 'IN';
-                    if (entry.item_type == 'PRODUCT') { entry.source = 'PRODUCTION'; } else if (entry.item_type == 'MATERIAL') { entry.source = 'PURCHASE'; }
+                    if (isGrnPayload) {
+                        entry.source = 'PURCHASE';
+                    } else if (!entry.source) {
+                        entry.source = entry.item_type === 'PRODUCT' ? 'PRODUCTION' : 'PURCHASE';
+                    }
                     prepared.push(entry);
                 }
 
+                await lockAndValidateInventoryMovements(prepared, t);
                 const created = await Stock.bulkCreate(prepared, { transaction: t, returning: true });
                 await t.commit();
-                
+
                 // Refresh current values for all affected items
                 await refreshCurrentValueBulk(created).catch(err => console.error('Refresh error:', err));
-                
+
                 return res.status(201).json({ success: true, data: created, message: `${created.length} stock records created` });
             } catch (innerErr) {
                 await t.rollback();
-                return res.status(500).json({ success: false, message: innerErr.message });
+                return res.status(innerErr.status || 500).json({
+                    success: false,
+                    ...(innerErr.code ? { code: innerErr.code } : {}),
+                    message: innerErr.message,
+                });
             }
         } catch (err) {
             console.error('[StockController.bulkCreate] Error:', err);
@@ -285,7 +492,7 @@ const StockController = {
     },
 
     getSKUlist: async (req, res) => {
-        try {          
+        try {
             const result = await StockRepo.getSKUlist();
             if (result.success) return res.status(200).json(result);
             return res.status(400).json(result);
@@ -322,7 +529,7 @@ const StockController = {
         try {
             const sku = req.query.sku ? String(req.query.sku) : null;
             const itemType = req.query.item_type ? String(req.query.item_type).toUpperCase() : null;
-            
+
             if (!sku) {
                 return res.status(400).json({ success: false, message: 'SKU is required' });
             }
@@ -338,12 +545,6 @@ const StockController = {
     // GET /stock/summary - return aggregated stock per product
     summary: async (req, res) => {
         try {
-            // differentiate period behavior:
-            // - if period=last_three_months -> return the last-three-months view (snapshot-before-window + ledger records)
-            // - if year+month -> return stored monthly snapshot
-            // - if period (other) or start/end provided -> compute aggregated totals within that range
-            // - otherwise -> return snapshot-aware aggregated summary
-
             const period = (req.query.period || '').toString().trim().toLowerCase();
             const asOf = req.query.asOf || req.query.as_of || null;
 
@@ -361,15 +562,12 @@ const StockController = {
                 return res.status(400).json(result);
             }
 
-            // if a named period or explicit start/end is provided, compute range and aggregate within it
             const startRaw = req.query.start || req.query.start_date || null;
             const endRaw = req.query.end || req.query.end_date || null;
             if (period || startRaw || endRaw) {
                 const filters = {};
                 if (req.query.product_id) filters.product_id = Number(req.query.product_id);
-                // apply named period if present
                 if (period) StockController._applyPeriodToFilters(req, filters);
-                // explicit start/end override
                 let start = filters.start_date || (startRaw ? new Date(startRaw).toISOString() : null);
                 let end = filters.end_date || null;
                 if (endRaw && !filters.end_date) {
@@ -384,7 +582,6 @@ const StockController = {
                 return res.status(200).json({ success: true, summary: rangeResult.data, start, end });
             }
 
-            // otherwise return snapshot-aware aggregated summary
             const result = await StockRepo.getStockSummaryWithSnapshot();
             if (result.success) return res.status(200).json(result);
             return res.status(400).json(result);
@@ -419,14 +616,11 @@ const StockController = {
 
     // POST /stock/sell - record sale stock reductions
     sell: async (req, res) => {
-        try {
-            const payload = req.body || {};
-            const result = await StockRepo.sellProducts(payload);
-            if (result.success) return res.status(200).json(result);
-            return res.status(400).json(result);
-        } catch (err) {
-            return res.status(500).json({ success: false, message: err.message });
-        }
+        return res.status(409).json({
+            success: false,
+            code: 'DIRECT_SALE_STOCK_DISABLED',
+            message: 'Direct sales stock posting is disabled. Create a bill and approve it to record a sale.',
+        });
     },
 
     // POST /stock/milestone - create monthly snapshot (body: { year, month, createdBy })
@@ -539,7 +733,6 @@ const StockController = {
             const id = Number(req.params.id);
             if (!id) return res.status(400).json({ success: false, message: 'Invalid id' });
             const payload = req.body || {};
-            // optional: set payload.updatedBy from req.user if auth exists
             const result = await StockRepo.updateStock(id, payload);
             if (result.success) return res.status(200).json(result);
             if (result.message === 'Stock not found') return res.status(404).json(result);
@@ -552,7 +745,7 @@ const StockController = {
     statusUpdate: async (req, res) => {
         try {
             const id = Number(req.params.id);
-            const statusParam = req.params.params; // route uses :params
+            const statusParam = req.params.params;
             if (!id || !statusParam) return res.status(400).json({ success: false, message: 'Invalid parameters' });
             const status = String(statusParam);
             const result = await StockRepo.updateStockStatus(id, status);

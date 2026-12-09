@@ -15,7 +15,7 @@ export const StockAdjustment = sequelize.define(
     item_name: { type: DataTypes.TEXT, allowNull: true },
     batch_number: { type: DataTypes.STRING, allowNull: true },
 
-    qty: { type: DataTypes.DECIMAL(14,2), allowNull: false, defaultValue: 0 },
+    qty: { type: DataTypes.DECIMAL(18, 4), allowNull: false, defaultValue: 0 },
     unit: { type: DataTypes.STRING, allowNull: true },
     cost: { type: DataTypes.DECIMAL(18,2), allowNull: true, defaultValue: 0 },
 

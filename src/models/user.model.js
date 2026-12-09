@@ -38,6 +38,11 @@ export const User = sequelize.define(
             allowNull: false,
             defaultValue: "user" // possible values: 'admin', 'user'
         },
+        supervisor_code: {
+            type: DataTypes.STRING(5),
+            allowNull: true,
+            defaultValue: null,
+        },
         admin_active: {
             type: DataTypes.BOOLEAN,
             allowNull: true,

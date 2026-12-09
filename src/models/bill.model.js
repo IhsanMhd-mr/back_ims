@@ -46,6 +46,14 @@ export const Bill = sequelize.define(
       allowNull: false,
       defaultValue: "PENDING",
     },
+    // Sale-state and payment-state intentionally remain separate.  Creating
+    // or approving a bill never implies that payment was collected.
+    payment_status: {
+      type: DataTypes.STRING,
+      allowNull: false,
+      defaultValue: 'UNPAID',
+      validate: { isIn: [['UNPAID', 'PARTIALLY_PAID', 'PAID']] },
+    },
     customer_id: {
       type: DataTypes.INTEGER,
       allowNull: true,
@@ -66,6 +74,9 @@ export const Bill = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+    // Rejection attribution retained (no generic/bill audit table exists; approval actor lives on stock_records.createdBy).
+    rejected_by: { type: DataTypes.INTEGER, allowNull: true },
+    rejected_at: { type: DataTypes.DATE, allowNull: true },
   },
   {
     tableName: "bills",

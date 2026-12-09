@@ -1,21 +1,23 @@
-import express from "express";
+import express from 'express';
+import UserController from '../controllers/user.controller.js';
+import { authMiddleware, requireMinRole, ROLES } from '../middlewares/auth.middleware.js';
+import { loginRateLimiter } from '../middlewares/security.middleware.js';
+
 const router = express.Router();
-import UserController from "../controllers/user.controller.js";
-import upload from "../config/config.multer.js";
-// import authentication from "../middleware/userAuthentication.js";
-// import {adminAuth} from "../middleware/adminAuth.js";
 
+// Public authentication endpoint (protected by brute-force rate limiter)
+router.post('/login', loginRateLimiter, UserController.userLogin);
 
-router.post("/register", UserController.registerUser);
-router.post("/login", UserController.userLogin);
-// router.patch("/updateUserAccess/:id",UserController.updateUserAccess)
-// router.put("/changePassword/id", authentication.authenticateToken,UserController.changeUserPassword)
+// Authenticated current-user profile check
+router.get('/me', authMiddleware, UserController.me);
 
-router.get("/getAllUsers", UserController.getAllUsersForUser);
-router.get("/getUser/:id", UserController.getUserById);
-router.put("/put/:id", UserController.update); // update updated by
-router.patch("/status/:id/:params", UserController.statusUpdate);//update status
-router.patch("/remove/:id", UserController.remove); //status delete deleted by
-router.delete("/admin_delete/:id", UserController.adminDelete); // normal delete
+// Admin-managed user registration & administration
+router.post('/register', authMiddleware, requireMinRole(ROLES.ADMIN), UserController.registerUser);
+router.get('/getAllUsers', authMiddleware, requireMinRole(ROLES.ADMIN), UserController.getAllUsersForUser);
+router.get('/getUser/:id', authMiddleware, UserController.getUserById);
+router.put('/put/:id', authMiddleware, requireMinRole(ROLES.ADMIN), UserController.update);
+router.patch('/status/:id/:params', authMiddleware, requireMinRole(ROLES.ADMIN), UserController.statusUpdate);
+router.patch('/remove/:id', authMiddleware, requireMinRole(ROLES.ADMIN), UserController.remove);
+router.delete('/admin_delete/:id', authMiddleware, requireMinRole(ROLES.SUPER_ADMIN), UserController.adminDelete);
 
 export default router;

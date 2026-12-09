@@ -18,9 +18,9 @@ const VendorRepo = {
       const vendor = await Vendor.create({
         unique_id,
         company_name: payload.company_name,
-        contact_no: payload.contact_no,
+        contact_no: payload.contact_no ?? payload.contact ?? null,
         address: payload.address,
-        remarks: payload.remarks,
+        remarks: payload.remarks ?? payload.notes ?? null,
         status: payload.status || 'ACTIVE',
       });
       return { success: true, data: vendor, message: 'Vendor created' };
@@ -81,7 +81,12 @@ const VendorRepo = {
     try {
       const vendor = await Vendor.findByPk(id);
       if (!vendor) return { success: false, message: 'Vendor not found' };
-      await vendor.update(updateData);
+      const normalizedUpdate = {
+        ...updateData,
+        ...(updateData.contact !== undefined && updateData.contact_no === undefined ? { contact_no: updateData.contact } : {}),
+        ...(updateData.notes !== undefined && updateData.remarks === undefined ? { remarks: updateData.notes } : {}),
+      };
+      await vendor.update(normalizedUpdate);
       return { success: true, data: vendor, message: 'Vendor updated' };
     } catch (error) {
       return { success: false, message: error?.message };

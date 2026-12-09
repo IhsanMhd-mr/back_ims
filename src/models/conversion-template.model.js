@@ -12,7 +12,6 @@ export const ConversionTemplate = sequelize.define(
     template_name: {
       type: DataTypes.STRING,
       allowNull: false,
-      unique: true,
     },
     description: {
       type: DataTypes.TEXT,
@@ -42,6 +41,14 @@ export const ConversionTemplate = sequelize.define(
       defaultValue: 'ACTIVE',
       validate: {
         isIn: [['ACTIVE', 'INACTIVE', 'ARCHIVED']],
+      },
+    },
+    version: {
+      type: DataTypes.INTEGER,
+      allowNull: false,
+      defaultValue: 1,
+      validate: {
+        min: 1,
       },
     },
     created_by: {

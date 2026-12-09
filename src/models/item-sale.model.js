@@ -30,9 +30,13 @@ export const ItemSale = sequelize.define(
             allowNull: true,
         },
         quantity: {
-            type: DataTypes.INTEGER,
+            type: DataTypes.DECIMAL(18, 4),
             allowNull: false,
             defaultValue: 1,
+            get() {
+                const raw = this.getDataValue('quantity');
+                return raw === null || raw === undefined ? raw : Number(raw);
+            },
         },
         unit_price: {
             type: DataTypes.DECIMAL(12, 2),

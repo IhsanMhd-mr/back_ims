@@ -1,59 +1,70 @@
 import { Product } from '../models/product.model.js';
-import { Op } from 'sequelize';
+import { Op, fn, col, where as seqWhere } from 'sequelize';
 import sequelize from '../config/db.js';
+import { parseUserQty3, roundQty3 } from '../core/precision.js';
 
 const ProductRepo = {
     createProductEntry: async (productData) => {
         try {
             console.log('[ProductRepo] CREATE - Input data:', productData);
 
-            // Fetch existing products ordered by SKU (DESC) to get the latest
-            const skuList = await ProductRepo.getSkuGroups({ order: [['sku', 'DESC']] });
-            
-            // Handle empty database - generate initial SKU
-            if (!skuList.success || !skuList.data || skuList.data.length === 0) {
-                const initialSku = 'PR0001';
-                productData.sku = initialSku;
-                productData.variant_id = initialSku;
-                console.log("[ProductRepo] CREATE - No existing products, using initial SKU:", initialSku);
-                
-                // Map incoming frontend `qty` or legacy `weight` to the new `quantity` column
-                if (productData.qty !== undefined && productData.qty !== null) {
-                    productData.quantity = parseInt(productData.qty, 10);
-                } else if (productData.weight !== undefined && productData.weight !== null) {
-                    productData.quantity = parseInt(productData.weight, 10);
+            const allExisting = await Product.findAll({
+                attributes: ['sku', 'variant_id'],
+                paranoid: false,
+            });
+
+            const existingSkus = new Set();
+            const existingVariants = new Set();
+            let hasProdPrefix = false;
+            let maxNum = 0;
+
+            for (const row of allExisting) {
+                const s = String(row.sku || '').trim();
+                const v = String(row.variant_id || '').trim();
+                if (s) existingSkus.add(s.toUpperCase());
+                if (v) existingVariants.add(v.toUpperCase());
+                const m = s.match(/^(PROD|PR)(\d+)$/i);
+                if (m) {
+                    if (m[1].toUpperCase() === 'PROD') hasProdPrefix = true;
+                    const n = parseInt(m[2], 10);
+                    if (!Number.isNaN(n) && n > maxNum) maxNum = n;
                 }
-                
-                const newProduct = await Product.create(productData);
-                console.log('[ProductRepo] CREATE - Product created successfully:', newProduct.id);
-                return { success: true, data: newProduct, message: 'Product created successfully' };
             }
 
-            // Get the last (highest) SKU and parse it
-            const lastSku = skuList.data[0].sku;
-            console.log("[ProductRepo] CREATE - Last SKU found:", lastSku);
-            
-            const match = lastSku.match(/^([a-zA-Z]+)(\d+)$/);
-            if (!match) {
-                return { success: false, message: `Invalid SKU format: ${lastSku}. Expected format: PROD0001, PROD0002, etc.` };
+            const prefix = hasProdPrefix || existingSkus.size > 0 ? 'PROD' : 'PR';
+            let nextNum = maxNum + 1;
+            let newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
+            while (existingSkus.has(newSku.toUpperCase()) || existingVariants.has(newSku.toUpperCase())) {
+                nextNum += 1;
+                newSku = `${prefix}${String(nextNum).padStart(4, '0')}`;
             }
 
-            const typeWord = match[1];
-            const skuNumber = match[2];
-            
-            // Increment numeric part
-            let newSkuNumber = parseInt(skuNumber, 10) + 1;
-            let newSku = typeWord + String(newSkuNumber).padStart(4, '0');
-            
             productData.sku = newSku;
+            productData.variant_no = 0;
             productData.variant_id = newSku;
             console.log("[ProductRepo] CREATE - Generated new SKU:", newSku);
 
-            // Map incoming frontend `qty` or legacy `weight` to the new `quantity` column
-            if (productData.qty !== undefined && productData.qty !== null) {
-                productData.quantity = parseInt(productData.qty, 10);
-            } else if (productData.weight !== undefined && productData.weight !== null) {
-                productData.quantity = parseInt(productData.weight, 10);
+            // Map incoming frontend `quantity`, `qty`, or legacy `weight` to `quantity` (up to 3 dp)
+            const rawQty =
+                productData.quantity !== undefined && productData.quantity !== null && String(productData.quantity).trim() !== ''
+                    ? productData.quantity
+                    : productData.qty !== undefined && productData.qty !== null && String(productData.qty).trim() !== ''
+                        ? productData.qty
+                        : productData.weight !== undefined && productData.weight !== null && String(productData.weight).trim() !== ''
+                            ? productData.weight
+                            : null;
+            if (rawQty !== null) {
+                productData.quantity = parseUserQty3(rawQty, 'Quantity', { allowZero: true });
+            }
+            if (Object.prototype.hasOwnProperty.call(productData, 'memo_unit')) {
+                productData.memo_unit = productData.memo_unit == null || String(productData.memo_unit).trim() === ''
+                    ? null
+                    : String(productData.memo_unit).trim();
+            }
+            if (Object.prototype.hasOwnProperty.call(productData, 'memo_capacity')) {
+                productData.memo_capacity = productData.memo_capacity == null || String(productData.memo_capacity).trim() === ''
+                    ? null
+                    : String(productData.memo_capacity).trim();
             }
             
             const newProduct = await Product.create(productData);
@@ -65,7 +76,7 @@ const ProductRepo = {
         }
     },
 
-    getProducts: async ({ page = 1, limit = 20, filters = {}, order = [['createdAt', 'DESC']] } = {}) => {
+    getProducts: async ({ page = 1, limit = 20, filters = {}, order = [['sku', 'ASC'], ['variant_no', 'ASC'], ['id', 'ASC']] } = {}) => {
         try {
             console.log('[ProductRepo] GET ALL - Query params:', { page, limit, filters });
             const offset = (page - 1) * limit;
@@ -95,7 +106,7 @@ const ProductRepo = {
     },
 
     // Return a lightweight product list with selected attributes for frontends
-    getProductSummaries: async ({ page = 1, limit = 20, filters = {}, order = [['createdAt', 'DESC']] } = {}) => {
+    getProductSummaries: async ({ page = 1, limit = 20, filters = {}, order = [['sku', 'ASC'], ['variant_no', 'ASC'], ['id', 'ASC']] } = {}) => {
         try {
             const offset = (page - 1) * limit;
             // build where clause; support name partial match alongside other filters
@@ -105,7 +116,7 @@ const ProductRepo = {
                 if (filters.name) where.name = { [Op.iLike]: `%${filters.name}%` };
                 if (filters.sku) where.sku = filters.sku;
             }
-            const attributes = ['id','sku','variant_id','name','cost','mrp','quantity','unit','tags','status'];
+            const attributes = ['id','sku','variant_no','variant_id','name','cost','mrp','quantity','unit','memo_unit','memo_capacity','tags','status'];
             const { rows: data, count: total } = await Product.findAndCountAll({ where, order, limit, offset, attributes });
             return {
                 success: true,
@@ -127,11 +138,11 @@ const ProductRepo = {
         }
     },
 
-    // Return full product records for a given SKU (all variants)
+    // Return full product records for a given SKU (all variants in numeric variant_no order)
     getProductsBySku: async (sku) => {
         try {
             if (!sku) return { success: false, message: 'sku is required' };
-            const data = await Product.findAll({ where: { sku }, order: [['variant_id', 'ASC']] });
+            const data = await Product.findAll({ where: { sku }, order: [['variant_no', 'ASC'], ['id', 'ASC']] });
             return { success: true, data };
         } catch (error) {
             return { success: false, message: error.message };
@@ -159,7 +170,7 @@ const ProductRepo = {
         try {
             if (!code) return { success: false, message: 'code is required' };
             console.log('[ProductRepo] GET BY CODE - Fetching product with code:', code);
-            const product = await Product.findOne({ where: { sku: code } });
+            const product = await Product.findOne({ where: { sku: code }, order: [['variant_no', 'ASC'], ['id', 'ASC']] });
             if (!product) {
                 console.log('[ProductRepo] GET BY CODE - Product not found');
                 return { success: false, message: 'Product not found' };
@@ -194,7 +205,40 @@ const ProductRepo = {
         try {
             const product = await Product.findByPk(id);
             if (!product) return { success: false, message: 'Product not found' };
-            await product.update(updateData);
+
+            const {
+                id: _id,
+                sku: _sku,
+                variant_no: _vno,
+                variant_id: _vid,
+                createdAt: _ca,
+                updatedAt: _ua,
+                deletedAt: _da,
+                qty: rawQty,
+                weight: rawWeight,
+                ...safeData
+            } = updateData || {};
+
+            const incomingQty =
+                safeData.quantity !== undefined && safeData.quantity !== null && String(safeData.quantity).trim() !== ''
+                    ? safeData.quantity
+                    : rawQty !== undefined && rawQty !== null && String(rawQty).trim() !== ''
+                        ? rawQty
+                        : rawWeight !== undefined && rawWeight !== null && String(rawWeight).trim() !== ''
+                            ? rawWeight
+                            : undefined;
+
+            if (incomingQty !== undefined) {
+                safeData.quantity = parseUserQty3(incomingQty, 'Quantity', { allowZero: true });
+            }
+            if (Object.prototype.hasOwnProperty.call(safeData, 'memo_unit')) {
+                safeData.memo_unit = safeData.memo_unit == null || String(safeData.memo_unit).trim() === '' ? null : String(safeData.memo_unit).trim();
+            }
+            if (Object.prototype.hasOwnProperty.call(safeData, 'memo_capacity')) {
+                safeData.memo_capacity = safeData.memo_capacity == null || String(safeData.memo_capacity).trim() === '' ? null : String(safeData.memo_capacity).trim();
+            }
+
+            await product.update(safeData);
             return { success: true, data: product, message: 'Product updated successfully' };
         } catch (error) {
             return { success: false, message: error.message };
@@ -242,6 +286,8 @@ const ProductRepo = {
             const offset = (page - 1) * limit;
             const where = {
                 [Op.or]: [
+                    { sku: { [Op.iLike]: `%${searchTerm}%` } },
+                    { variant_id: { [Op.iLike]: `%${searchTerm}%` } },
                     { name: { [Op.iLike]: `%${searchTerm}%` } },
                     { description: { [Op.iLike]: `%${searchTerm}%` } }
                 ]
@@ -289,87 +335,77 @@ const ProductRepo = {
                 return { success: false, message: 'Source product not found' };
             }
 
-            // If newVariantId not provided, generate next one according to scheme:
-            // base = sku (sourceVariantId split on '*'), then sku*1, sku*2, ...
-            if (!newVariantId) {
-                const baseSku = String(sourceVariantId).split('*')[0];
-                // find existing variant_ids that start with baseSku
-                const candidates = await Product.findAll({
-                    where: { variant_id: { [Op.iLike]: `${baseSku}%` } },
-                    attributes: ['variant_id'],
-                    transaction: t
-                });
-
-                // compute highest numeric suffix for pattern baseSku*<num>
-                let maxNum = 0;
-                const esc = baseSku.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                const re = new RegExp(`^${esc}\*(\\d+)$`, 'i');
-                for (const row of candidates) {
-                    const vid = String(row.variant_id || '');
-                    if (vid.toLowerCase() === baseSku.toLowerCase()) continue; // base exists
-                    const m = vid.match(re);
-                    if (m) {
-                        const n = parseInt(m[1], 10);
-                        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
-                    }
-                }
-
-                const nextNumber = maxNum + 1;
-                newVariantId = `${baseSku}*${nextNumber}`;
+            const baseSku = String(source.sku || '').trim();
+            if (!baseSku || baseSku.includes('*')) {
+                await t.rollback();
+                return { success: false, message: 'Source product has an invalid base SKU' };
             }
 
-            // ensure new variant_id does not already exist
-            // If it exists, auto-generate the next available suffix (baseSku*<n>)
-            let attemptVariant = newVariantId;
-            let attempt = 0;
-            while (true) {
-                const exists = await Product.findOne({ 
-                    where: { variant_id: attemptVariant }, 
-                    transaction: t 
-                });
-                if (!exists) {
-                    // found a free variant id
-                    newVariantId = attemptVariant;
-                    break;
+            // Lock all active + soft-deleted variants under this base SKU to serialize numbering
+            const siblings = await Product.findAll({
+                where: seqWhere(fn('UPPER', col('sku')), baseSku.toUpperCase()),
+                attributes: ['id', 'sku', 'variant_no', 'variant_id'],
+                paranoid: false,
+                order: [['variant_no', 'ASC'], ['id', 'ASC']],
+                transaction: t,
+                lock: t.LOCK.UPDATE,
+            });
+
+            const usedVariantNos = new Set();
+            const usedVariantIds = new Set();
+            let maxVariantNo = 0;
+            const esc = baseSku.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
+            const suffixRegex = new RegExp(`^${esc}\\*([1-9]\\d*)$`, 'i');
+
+            for (const row of siblings) {
+                const vid = String(row.variant_id || '').trim();
+                if (vid) usedVariantIds.add(vid.toUpperCase());
+                const vno = Number(row.variant_no);
+                if (Number.isInteger(vno) && vno >= 0) {
+                    usedVariantNos.add(vno);
+                    if (vno > maxVariantNo) maxVariantNo = vno;
                 }
-
-                // derive baseSku from the attempted variant id (part before first '*')
-                const baseSku = String(attemptVariant).split('*')[0];
-
-                // fetch all candidates that start with baseSku in DESC order (per request)
-                const candidates = await Product.findAll({
-                    where: { variant_id: { [Op.iLike]: `${baseSku}%` } },
-                    attributes: ['variant_id'],
-                    order: [['variant_id', 'DESC']],
-                    transaction: t
-                });
-
-                // compute highest numeric suffix for pattern baseSku*<num>
-                let maxNum = 0;
-                const esc = baseSku.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-                const re = new RegExp(`^${esc}\\*(\\d+)$`, 'i');
-                
-                for (const row of candidates) {
-                    const vid = String(row.variant_id || '');
-                    if (vid.toLowerCase() === baseSku.toLowerCase()) continue; // base exists without suffix
-                    const m = vid.match(re);
-                    if (m) {
-                        const n = parseInt(m[1], 10);
-                        if (!Number.isNaN(n) && n > maxNum) maxNum = n;
+                const m = vid.match(suffixRegex);
+                if (m) {
+                    const parsed = parseInt(m[1], 10);
+                    if (Number.isInteger(parsed) && parsed > 0) {
+                        usedVariantNos.add(parsed);
+                        if (parsed > maxVariantNo) maxVariantNo = parsed;
                     }
                 }
+            }
 
-                const nextNumber = maxNum + 1;
-                attemptVariant = `${baseSku}*${nextNumber}`;
-                attempt += 1;
+            let targetVariantNo;
+            let resolvedVariantId;
 
-                console.log(`[ProductRepo] CLONE - target ${String(newVariantId)} exists, auto-generating -> ${attemptVariant} (attempt ${attempt})`);
-
-                // safety: avoid infinite loops - give up after reasonable attempts
-                if (attempt > 50) {
+            if (newVariantId !== undefined && newVariantId !== null && String(newVariantId).trim() !== '') {
+                const candidate = String(newVariantId).trim();
+                const exactMatch = candidate.match(new RegExp(`^${esc}\\*([1-9]\\d*)$`));
+                if (!exactMatch) {
                     await t.rollback();
-                    return { success: false, message: 'Unable to generate unique variant_id after multiple attempts' };
+                    return {
+                        success: false,
+                        message: `Invalid newVariantId "${candidate}": must match "${baseSku}*<positive integer>"`,
+                    };
                 }
+                targetVariantNo = parseInt(exactMatch[1], 10);
+                resolvedVariantId = `${baseSku}*${targetVariantNo}`;
+                if (usedVariantNos.has(targetVariantNo) || usedVariantIds.has(resolvedVariantId.toUpperCase())) {
+                    await t.rollback();
+                    return {
+                        success: false,
+                        message: `Variant "${resolvedVariantId}" (variant_no=${targetVariantNo}) already exists for SKU ${baseSku}`,
+                    };
+                }
+            } else {
+                targetVariantNo = maxVariantNo + 1;
+                while (
+                    usedVariantNos.has(targetVariantNo) ||
+                    usedVariantIds.has(`${baseSku}*${targetVariantNo}`.toUpperCase())
+                ) {
+                    targetVariantNo += 1;
+                }
+                resolvedVariantId = `${baseSku}*${targetVariantNo}`;
             }
 
             // copy source data, remove PK / timestamps
@@ -380,23 +416,46 @@ const ProductRepo = {
             delete toCreate.updatedAt;
             delete toCreate.deletedAt;
 
-            // set the new variant id and apply overrides
-            toCreate.variant_id = newVariantId;
-            Object.assign(toCreate, overrides);
-            // compatibility: ensure `quantity` is present when cloning from older rows using `weight` or `qty`
-            if (overrides.quantity === undefined) {
-                if (toCreate.qty !== undefined && toCreate.qty !== null) toCreate.quantity = parseInt(toCreate.qty, 10);
-                else if (toCreate.weight !== undefined && toCreate.weight !== null) toCreate.quantity = parseInt(toCreate.weight, 10);
+            const {
+                id: _id,
+                sku: _sku,
+                variant_no: _vno,
+                variant_id: _vid,
+                createdAt: _ca,
+                updatedAt: _ua,
+                deletedAt: _da,
+                qty: overrideQty,
+                weight: overrideWeight,
+                ...safeOverrides
+            } = overrides || {};
+
+            Object.assign(toCreate, safeOverrides);
+            toCreate.sku = baseSku;
+            toCreate.variant_no = targetVariantNo;
+            toCreate.variant_id = resolvedVariantId;
+
+            if (safeOverrides.quantity !== undefined && safeOverrides.quantity !== null && String(safeOverrides.quantity).trim() !== '') {
+                toCreate.quantity = parseUserQty3(safeOverrides.quantity, 'Quantity', { allowZero: true });
+            } else if (overrideQty !== undefined && overrideQty !== null && String(overrideQty).trim() !== '') {
+                toCreate.quantity = parseUserQty3(overrideQty, 'Quantity', { allowZero: true });
+            } else if (overrideWeight !== undefined && overrideWeight !== null && String(overrideWeight).trim() !== '') {
+                toCreate.quantity = parseUserQty3(overrideWeight, 'Quantity', { allowZero: true });
+            } else {
+                toCreate.quantity = roundQty3(sourcePlain.quantity ?? 0);
             }
+
             if (createdBy !== null) toCreate.createdBy = createdBy;
 
             const newProduct = await Product.create(toCreate, { transaction: t });
             await t.commit();
-            console.log('[ProductRepo] CLONE - created new product id:', newProduct.id, 'variant_id:', newProduct.variant_id);
+            console.log('[ProductRepo] CLONE - created new product id:', newProduct.id, 'variant_no:', newProduct.variant_no, 'variant_id:', newProduct.variant_id);
             return { success: true, data: newProduct, message: 'Product cloned successfully' };
         } catch (error) {
             await t.rollback();
             console.error('[ProductRepo] CLONE - Error cloning product:', error.message);
+            if (error?.name === 'SequelizeUniqueConstraintError') {
+                return { success: false, message: 'Variant number already exists for this SKU' };
+            }
             return { success: false, message: error.message };
         }
     }

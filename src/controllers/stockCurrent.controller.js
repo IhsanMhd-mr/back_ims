@@ -15,6 +15,7 @@ const StockCurrentController = {
 
     // GET /stock/current-values
     getAllCurrentValues: async (req, res) => {
+        res.locals.noCache = true;
         try {
             const filters = req.query || {};
             const result = await StockCurrentService.getAllCurrentValues(filters);

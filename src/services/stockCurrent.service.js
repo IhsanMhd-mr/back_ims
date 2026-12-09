@@ -81,7 +81,7 @@ const StockCurrentService = {
                         last_movement_date = record.date;
                         if (cost > 0) last_cost = cost;
                     }
-                    current_quantity = Math.max(0, current_quantity);
+                    // Preserve negative inventory balances without clamping to zero
                     const updateData = { item_type, fk_id, sku, variant_id, item_name, unit, current_quantity, last_movement_date, last_cost };
                     const updateResult = await StockCurrentRepo.upsertStockCurrentValue(updateData);
                     if (updateResult.success) {
@@ -166,7 +166,7 @@ const StockCurrentService = {
                             last_movement_date = record.date;
                             if (cost > 0) last_cost = cost;
                         }
-                        current_quantity = Math.max(0, current_quantity);
+                        // Preserve negative inventory balances without clamping to zero
                         const updateData = { item_type, fk_id, sku, variant_id, item_name, unit, current_quantity, last_movement_date, last_cost };
                         const updateResult = await StockCurrentRepo.upsertStockCurrentValue(updateData);
                         if (updateResult.success) {

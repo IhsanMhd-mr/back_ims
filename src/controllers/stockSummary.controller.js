@@ -213,24 +213,23 @@ const StockSummaryController = {
         return res.status(400).json({ success: false, message: 'Invalid year or month. Must be between 1-12.' });
       }
 
-      const start = new Date(year, month - 1, 1);
-      const end = new Date(year, month, 0); // last day of month
-      const startStr = start.toISOString().split('T')[0];
-      const endStr = end.toISOString().split('T')[0];
-      const monthDate = `${year}-${String(month).padStart(2, '0')}-01`;
+      const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+      const startStr = `${year}-${String(month).padStart(2, '0')}-01`;
+      const endStr = `${year}-${String(month).padStart(2, '0')}-${String(daysInMonth).padStart(2, '0')}`;
+      const monthDate = startStr;
 
       // Aggregate per item across stock_records
       const sql = `
-        SELECT s.item_type, s.fk_id, s.sku, s.variant_id, s.item_name, s.unit,
-          COALESCE(SUM(CASE WHEN s.date < :start THEN s.qty ELSE 0 END),0) AS opening_qty,
+        SELECT s.item_type, s.fk_id, MAX(s.sku) AS sku, MAX(s.variant_id) AS variant_id, MAX(s.item_name) AS item_name, MAX(s.unit) AS unit,
+          COALESCE(SUM(CASE WHEN s.date < :start THEN (CASE WHEN s.movement_type = 'IN' THEN s.qty ELSE -s.qty END) ELSE 0 END),0) AS opening_qty,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'IN' THEN s.qty ELSE 0 END),0) AS in_qty,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'OUT' THEN s.qty ELSE 0 END),0) AS out_qty,
-          COALESCE(SUM(CASE WHEN s.date < :start THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS opening_value,
+          COALESCE(SUM(CASE WHEN s.date < :start THEN (CASE WHEN s.movement_type = 'IN' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE -(COALESCE(s.cost,0) * COALESCE(s.qty,0)) END) ELSE 0 END),0) AS opening_value,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'IN' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS in_value,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'OUT' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS out_value
         FROM stock_records s
-        WHERE s.date <= :end
-        GROUP BY s.item_type, s.fk_id, s.sku, s.variant_id, s.item_name, s.unit
+        WHERE s.date <= :end AND s.status = 'ACTIVE' AND s."deletedAt" IS NULL
+        GROUP BY s.item_type, s.fk_id
       `;
 
       const groups = await sequelize.query(sql, { 
@@ -355,16 +354,16 @@ const StockSummaryController = {
       const endStr = endDate.toISOString().split('T')[0];
 
       const sql = `
-        SELECT s.item_type, s.fk_id, s.sku, s.variant_id, s.item_name, s.unit,
-          COALESCE(SUM(CASE WHEN s.date < :start THEN s.qty ELSE 0 END),0) AS opening_qty,
+        SELECT s.item_type, s.fk_id, MAX(s.sku) AS sku, MAX(s.variant_id) AS variant_id, MAX(s.item_name) AS item_name, MAX(s.unit) AS unit,
+          COALESCE(SUM(CASE WHEN s.date < :start THEN (CASE WHEN s.movement_type = 'IN' THEN s.qty ELSE -s.qty END) ELSE 0 END),0) AS opening_qty,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'IN' THEN s.qty ELSE 0 END),0) AS in_qty,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'OUT' THEN s.qty ELSE 0 END),0) AS out_qty,
-          COALESCE(SUM(CASE WHEN s.date < :start THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS opening_value,
+          COALESCE(SUM(CASE WHEN s.date < :start THEN (CASE WHEN s.movement_type = 'IN' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE -(COALESCE(s.cost,0) * COALESCE(s.qty,0)) END) ELSE 0 END),0) AS opening_value,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'IN' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS in_value,
           COALESCE(SUM(CASE WHEN s.date >= :start AND s.date <= :end AND s.movement_type = 'OUT' THEN (COALESCE(s.cost,0) * COALESCE(s.qty,0)) ELSE 0 END),0) AS out_value
         FROM stock_records s
-        WHERE s.date <= :end
-        GROUP BY s.item_type, s.fk_id, s.sku, s.variant_id, s.item_name, s.unit
+        WHERE s.date <= :end AND s.status = 'ACTIVE' AND s."deletedAt" IS NULL
+        GROUP BY s.item_type, s.fk_id
       `;
 
       const groups = await sequelize.query(sql, { replacements: { start: startStr, end: endStr }, type: sequelize.QueryTypes.SELECT });

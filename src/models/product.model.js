@@ -13,6 +13,15 @@ export const Product = sequelize.define(
             type: DataTypes.STRING,
             allowNull: false,
         },
+        variant_no: {
+            type: DataTypes.INTEGER,
+            allowNull: false,
+            defaultValue: 0,
+            validate: {
+                isInt: true,
+                min: 0,
+            },
+        },
         variant_id: {
             type: DataTypes.STRING,
             allowNull: false,
@@ -43,9 +52,13 @@ export const Product = sequelize.define(
         // Note: using `field: 'weight'` keeps compatibility with existing DB column name
         // until you run the migration to rename the column to `quantity`.
         quantity: {
-            type: DataTypes.FLOAT,
+            type: DataTypes.DECIMAL(18, 4),
             allowNull: false,
-            defaultValue: 0
+            defaultValue: 0,
+            get() {
+                const raw = this.getDataValue('quantity');
+                return raw === null || raw === undefined ? raw : Number(raw);
+            },
         },
         unit: {
             type: DataTypes.STRING,
@@ -54,6 +67,16 @@ export const Product = sequelize.define(
         tags: {
             type: DataTypes.STRING,
             allowNull: true
+        },
+        memo_unit: {
+            type: DataTypes.STRING(100),
+            allowNull: true,
+            defaultValue: null
+        },
+        memo_capacity: {
+            type: DataTypes.STRING(120),
+            allowNull: true,
+            defaultValue: null
         },
         status: {
             type: DataTypes.STRING,
@@ -85,6 +108,11 @@ export const Product = sequelize.define(
             {
                 unique: true,
                 fields: ["variant_id"]
+            },
+            {
+                unique: true,
+                fields: ["sku", "variant_no"],
+                name: "idx_product_sku_variant_no"
             }
         ]
     }

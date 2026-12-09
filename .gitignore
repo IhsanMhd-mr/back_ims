@@ -1,18 +1,15 @@
 # Dependencies
 package-lock.json
 yarn.lock
-# Node dependencies
 /node_modules
 /node_modules/**/*
 node_modules/
 
-# Environment variables
+# Environment variables (never commit real secrets; keep *.example templates tracked)
 .env
-.env.local
-.env.*.local
-.env.development
-.env.test
-.env.production
+.env.*
+!.env.example
+!.env.*.example
 
 # Logs
 logs/
@@ -47,20 +44,20 @@ coverage/
 ehthumbs.db
 Thumbs.db
 
-# PostgreSQL
+# PostgreSQL dumps & backups
 *.dump
-*.sql
+backups/*.sql
 *.bak
 
 # Application specific
 uploads/*
 !uploads/.gitkeep
+data/
 temp/
 cache/
 src/temp/
 
 # Testing
-coverage/
 .nyc_output/
 
 # Miscellaneous
@@ -70,3 +67,18 @@ coverage/
 *.njsproj
 *.sln
 .vercel
+
+# Additional database dumps, local DB binaries & runtime artifacts
+*.sql
+*.sqlite
+*.sqlite3
+*.db
+pgdata/
+postgres-data/
+
+# Desktop packaging / installer artifacts (future)
+out/
+release/
+*.exe
+*.msi
+*.asar

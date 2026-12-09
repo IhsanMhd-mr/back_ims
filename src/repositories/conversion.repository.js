@@ -164,22 +164,38 @@ const ConversionRepo = {
   },
 
   /**
-   * Get available stock for a SKU
+   * Get available stock for a SKU (net IN - OUT, minus active bill allocations for PRODUCT)
    */
-  getStockBySku: async (sku, itemType = null) => {
+  getStockBySku: async (sku, itemType = null, options = {}) => {
     try {
-      const where = { sku, status: 'ACTIVE' };
+      const normalizedType = itemType ? String(itemType).toUpperCase() : null;
+      const fkId = Number(options.fk_id) > 0 ? Number(options.fk_id) : null;
+      const variantId = options.variant_id ? String(options.variant_id).trim() : null;
+      const transaction = options.transaction || undefined;
 
-      if (itemType) {
-        where.item_type = itemType;
-      }
+      const summaryRows = await Stock.sequelize.query(
+        `
+        SELECT
+          s.item_type,
+          s.fk_id,
+          MAX(s.unit) AS unit,
+          COALESCE(SUM(CASE WHEN s.movement_type = 'IN' THEN s.qty ELSE -s.qty END), 0) AS owned_qty
+        FROM stock_records s
+        WHERE s.sku = :sku
+          AND s.status = 'ACTIVE' AND s."deletedAt" IS NULL
+          AND (:itemType IS NULL OR s.item_type = :itemType)
+          AND (:fkId IS NULL OR s.fk_id = :fkId)
+          AND (:variantId IS NULL OR s.variant_id = :variantId)
+        GROUP BY s.item_type, s.fk_id
+        `,
+        {
+          replacements: { sku, itemType: normalizedType, fkId, variantId },
+          type: Stock.sequelize.QueryTypes.SELECT,
+          transaction,
+        },
+      );
 
-      const stocks = await Stock.findAll({
-        where,
-        order: [['date', 'ASC']], // FIFO
-      });
-
-      if (!stocks || stocks.length === 0) {
+      if (!summaryRows || summaryRows.length === 0) {
         return {
           success: false,
           available_qty: 0,
@@ -187,20 +203,72 @@ const ConversionRepo = {
         };
       }
 
-      // Calculate total available quantity
-      const totalQty = stocks.reduce((sum, s) => sum + (s.qty || 0), 0);
+      const ownedQty = summaryRows.reduce((sum, r) => sum + Number(r.owned_qty || 0), 0);
+      const productFkIds = summaryRows
+        .filter((r) => r.item_type === 'PRODUCT' && Number.isInteger(Number(r.fk_id)))
+        .map((r) => Number(r.fk_id));
+
+      let reservedQty = 0;
+      if (productFkIds.length > 0) {
+        const [allocRow] = await Stock.sequelize.query(
+          `
+          SELECT COALESCE(SUM(quantity), 0) AS reserved_qty
+          FROM bill_allocations
+          WHERE item_type = 'PRODUCT' AND status = 'ACTIVE' AND fk_id IN (:productFkIds)
+          `,
+          {
+            replacements: { productFkIds },
+            type: Stock.sequelize.QueryTypes.SELECT,
+            transaction,
+          },
+        );
+        reservedQty = Number(allocRow?.reserved_qty || 0);
+      }
+
+      const availableQty = Math.max(0, ownedQty - reservedQty);
+
+      const batchRows = await Stock.sequelize.query(
+        `
+        SELECT s.id, s.batch_number, s.cost, s.date,
+               s.qty - COALESCE(consumed.total_out, 0) AS remaining_qty
+        FROM stock_records s
+        LEFT JOIN (
+          SELECT source_batch_id, SUM(qty) AS total_out
+          FROM stock_records
+          WHERE movement_type = 'OUT' AND status = 'ACTIVE' AND "deletedAt" IS NULL
+            AND source_batch_id IS NOT NULL
+          GROUP BY source_batch_id
+        ) consumed ON consumed.source_batch_id = s.id
+        WHERE s.sku = :sku
+          AND s.status = 'ACTIVE' AND s."deletedAt" IS NULL
+          AND s.movement_type = 'IN'
+          AND (:itemType IS NULL OR s.item_type = :itemType)
+          AND (:fkId IS NULL OR s.fk_id = :fkId)
+          AND (:variantId IS NULL OR s.variant_id = :variantId)
+          AND (s.qty - COALESCE(consumed.total_out, 0)) > 0
+        ORDER BY s.date ASC, s.id ASC
+        `,
+        {
+          replacements: { sku, itemType: normalizedType, fkId, variantId },
+          type: Stock.sequelize.QueryTypes.SELECT,
+          transaction,
+        },
+      );
 
       return {
         success: true,
         sku,
-        available_qty: totalQty,
-        unit: stocks[0].unit,
-        item_type: stocks[0].item_type,
-        batches: stocks.map((s) => ({
-          batch_number: s.batch_number,
-          qty: s.qty,
-          cost: s.cost,
-          date: s.date,
+        owned_qty: ownedQty,
+        reserved_qty: reservedQty,
+        available_qty: availableQty,
+        unit: summaryRows[0].unit,
+        item_type: summaryRows[0].item_type,
+        batches: batchRows.map((b) => ({
+          id: b.id,
+          batch_number: b.batch_number,
+          qty: Number(b.remaining_qty),
+          cost: b.cost,
+          date: b.date,
         })),
       };
     } catch (error) {

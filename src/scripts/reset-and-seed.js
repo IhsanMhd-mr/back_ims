@@ -1,3 +1,4 @@
+import config from '../config/env.js';
 import sequelize from '../config/db.js';
 import { User } from '../models/user.model.js';
 import { Product } from '../models/product.model.js';
@@ -8,6 +9,13 @@ import { Bill } from '../models/bill.model.js';
 import { Customer } from '../models/customer.model.js';
 
 async function resetAndSeed() {
+    if (!config.env.isLocal || process.env.CONFIRM_DESTRUCTIVE_LOCAL_RESET !== 'YES') {
+        console.error(
+            `[SAFETY BLOCK] Refusing to run destructive reset-and-seed.js against IMS_ENV="${config.env.mode}" (${config.db.maskedTarget}). ` +
+            'Destructive database resets are strictly prohibited outside confirmed local throwaway environments.'
+        );
+        process.exit(1);
+    }
     try {
         console.log('🔄 Syncing database (force drop)...');
         await sequelize.sync({ force: true, logging: console.log });
