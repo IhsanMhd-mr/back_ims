@@ -114,6 +114,9 @@ export async function normalizeInventoryTransactionLines(
           }
         : {}),
       unit: source.unit || item.unit || null,
+      ...(source.purchase_cost == null && source.cost == null && item.cost != null
+        ? { purchase_cost: Number(item.cost), cost: Number(item.cost) }
+        : {}),
     };
     normalized.push({
       source: canonical,

@@ -16,6 +16,15 @@ export const ALLOWED_FONT_FAMILIES = [
 ];
 export const MAX_LOGO_DATA_URI_LENGTH = 512 * 1024; // 512 KB
 
+export const DOC_TYPE_TO_PROFILE = Object.freeze({
+  bill: 'sale',
+  bill_refund: 'sale',
+  grn: 'cost',
+  vendor_return: 'cost',
+  wastage: 'cost',
+  stock_adjustment: 'cost',
+});
+
 export const DEFAULT_COMPANY_INFO = {
   companyName: 'Your Company Name',
   address: {
@@ -64,6 +73,40 @@ export const DEFAULT_PRINT_SETTINGS = {
     headerColor: '#1e3a8a',
     accentColor: '#334155',
     showToolbarHeader: true,
+  },
+  profiles: {
+    sale: {
+      page: {
+        paperSize: 'A4',
+        orientation: 'portrait',
+        marginsMm: { top: 12, right: 12, bottom: 12, left: 12 },
+      },
+      appearance: {
+        fontFamily: "'Segoe UI', Arial, sans-serif",
+        fontSizePx: 12,
+        lineHeight: 1.45,
+        alignment: 'left',
+        headerColor: '#1e3a8a',
+        accentColor: '#334155',
+        showToolbarHeader: true,
+      },
+    },
+    cost: {
+      page: {
+        paperSize: 'A4',
+        orientation: 'portrait',
+        marginsMm: { top: 12, right: 12, bottom: 12, left: 12 },
+      },
+      appearance: {
+        fontFamily: "'Segoe UI', Arial, sans-serif",
+        fontSizePx: 12,
+        lineHeight: 1.45,
+        alignment: 'left',
+        headerColor: '#1e3a8a',
+        accentColor: '#334155',
+        showToolbarHeader: true,
+      },
+    },
   },
   documents: {
     bill: {
@@ -171,6 +214,8 @@ export const DEFAULT_PRINT_SETTINGS = {
         diffQty: true,
         unit: true,
         cost: true,
+        lineTotal: true,
+        totalCost: true,
         signature: true,
       },
     },
@@ -202,6 +247,8 @@ export const DEFAULT_PRINT_SETTINGS = {
         quantity: true,
         unit: true,
         cost: true,
+        lineTotal: true,
+        totalCost: true,
         signature: true,
       },
     },
@@ -233,6 +280,8 @@ export const DEFAULT_PRINT_SETTINGS = {
         quantity: true,
         unit: true,
         cost: true,
+        lineTotal: true,
+        totalCost: true,
         signature: true,
       },
     },
@@ -263,6 +312,8 @@ export const DEFAULT_PRINT_SETTINGS = {
         quantity: true,
         unit: true,
         cost: true,
+        lineTotal: true,
+        totalCost: true,
         signature: true,
       },
     },
@@ -399,46 +450,51 @@ export function validateAndNormalizePrintSettings(input = {}) {
     throw new PrintSettingsError('Invalid print settings payload', 400, 'INVALID_PRINT_SETTINGS');
   }
 
-  const pageIn = input.page || {};
-  const marginsIn = pageIn.marginsMm || {};
-  const appIn = input.appearance || {};
-  const docsIn = input.documents || {};
+  const normalizePageAndAppearance = (pageSrc, appSrc, fallbackPage, fallbackApp) => {
+    const pIn = pageSrc || {};
+    const mIn = pIn.marginsMm || {};
+    const aIn = appSrc || {};
+    return {
+      page: {
+        paperSize: ALLOWED_PAPER_SIZES.includes(pIn.paperSize) ? pIn.paperSize : fallbackPage.paperSize,
+        orientation: ALLOWED_ORIENTATIONS.includes(pIn.orientation) ? pIn.orientation : fallbackPage.orientation,
+        marginsMm: {
+          top: clampNumber(mIn.top, 0, 50, fallbackPage.marginsMm.top),
+          right: clampNumber(mIn.right, 0, 50, fallbackPage.marginsMm.right),
+          bottom: clampNumber(mIn.bottom, 0, 50, fallbackPage.marginsMm.bottom),
+          left: clampNumber(mIn.left, 0, 50, fallbackPage.marginsMm.left),
+        },
+      },
+      appearance: {
+        fontFamily: ALLOWED_FONT_FAMILIES.includes(aIn.fontFamily) ? aIn.fontFamily : fallbackApp.fontFamily,
+        fontSizePx: clampNumber(aIn.fontSizePx, 9, 20, fallbackApp.fontSizePx),
+        lineHeight: clampNumber(aIn.lineHeight, 1.1, 2.2, fallbackApp.lineHeight),
+        alignment: ALLOWED_ALIGNMENTS.includes(aIn.alignment) ? aIn.alignment : fallbackApp.alignment,
+        headerColor: isHexColor(aIn.headerColor, fallbackApp.headerColor),
+        accentColor: isHexColor(aIn.accentColor, fallbackApp.accentColor),
+        showToolbarHeader: aIn.showToolbarHeader !== undefined
+          ? Boolean(aIn.showToolbarHeader)
+          : fallbackApp.showToolbarHeader,
+      },
+    };
+  };
 
-  const paperSize = ALLOWED_PAPER_SIZES.includes(pageIn.paperSize)
-    ? pageIn.paperSize
-    : DEFAULT_PRINT_SETTINGS.page.paperSize;
-  const orientation = ALLOWED_ORIENTATIONS.includes(pageIn.orientation)
-    ? pageIn.orientation
-    : DEFAULT_PRINT_SETTINGS.page.orientation;
-  const alignment = ALLOWED_ALIGNMENTS.includes(appIn.alignment)
-    ? appIn.alignment
-    : DEFAULT_PRINT_SETTINGS.appearance.alignment;
-  const fontFamily = ALLOWED_FONT_FAMILIES.includes(appIn.fontFamily)
-    ? appIn.fontFamily
-    : DEFAULT_PRINT_SETTINGS.appearance.fontFamily;
+  const base = normalizePageAndAppearance(
+    input.page,
+    input.appearance,
+    DEFAULT_PRINT_SETTINGS.page,
+    DEFAULT_PRINT_SETTINGS.appearance,
+  );
+  const profilesIn = input.profiles || {};
+  const docsIn = input.documents || {};
 
   return {
     version: 1,
-    page: {
-      paperSize,
-      orientation,
-      marginsMm: {
-        top: clampNumber(marginsIn.top, 0, 50, DEFAULT_PRINT_SETTINGS.page.marginsMm.top),
-        right: clampNumber(marginsIn.right, 0, 50, DEFAULT_PRINT_SETTINGS.page.marginsMm.right),
-        bottom: clampNumber(marginsIn.bottom, 0, 50, DEFAULT_PRINT_SETTINGS.page.marginsMm.bottom),
-        left: clampNumber(marginsIn.left, 0, 50, DEFAULT_PRINT_SETTINGS.page.marginsMm.left),
-      },
-    },
-    appearance: {
-      fontFamily,
-      fontSizePx: clampNumber(appIn.fontSizePx, 9, 20, DEFAULT_PRINT_SETTINGS.appearance.fontSizePx),
-      lineHeight: clampNumber(appIn.lineHeight, 1.1, 2.2, DEFAULT_PRINT_SETTINGS.appearance.lineHeight),
-      alignment,
-      headerColor: isHexColor(appIn.headerColor, DEFAULT_PRINT_SETTINGS.appearance.headerColor),
-      accentColor: isHexColor(appIn.accentColor, DEFAULT_PRINT_SETTINGS.appearance.accentColor),
-      showToolbarHeader: appIn.showToolbarHeader !== undefined
-        ? Boolean(appIn.showToolbarHeader)
-        : DEFAULT_PRINT_SETTINGS.appearance.showToolbarHeader,
+    page: base.page,
+    appearance: base.appearance,
+    profiles: {
+      sale: normalizePageAndAppearance(profilesIn.sale?.page, profilesIn.sale?.appearance, base.page, base.appearance),
+      cost: normalizePageAndAppearance(profilesIn.cost?.page, profilesIn.cost?.appearance, base.page, base.appearance),
     },
     documents: {
       bill: normalizeDocumentConfig(DEFAULT_PRINT_SETTINGS.documents.bill, docsIn.bill),
