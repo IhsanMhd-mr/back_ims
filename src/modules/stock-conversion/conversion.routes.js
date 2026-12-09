@@ -13,7 +13,9 @@ export function createConversionRouter(conversionService) {
   const router = express.Router();
   router.use(authMiddleware);
 
-  // Side A — Templates
+  // ===========================================================================
+  // SIDE A — CONVERSION TEMPLATES (Read: USER+, Write: ADMIN+)
+  // ===========================================================================
   router.get('/templates', async (req, res) => {
     try {
       const result = await conversionService.listTemplates({
@@ -21,6 +23,7 @@ export function createConversionRouter(conversionService) {
         limit: req.query.limit,
         status: req.query.status || 'ACTIVE',
         search: req.query.search || '',
+        actor: req.user,
       });
       return res.status(200).json(result);
     } catch (err) {
@@ -30,7 +33,9 @@ export function createConversionRouter(conversionService) {
 
   router.get('/templates/:id', async (req, res) => {
     try {
-      const result = await conversionService.getTemplateById(req.params.id);
+      const result = await conversionService.getTemplateById(req.params.id, {
+        actor: req.user,
+      });
       return res.status(200).json(result);
     } catch (err) {
       return sendError(res, err);
@@ -41,7 +46,7 @@ export function createConversionRouter(conversionService) {
     try {
       const result = await conversionService.createTemplate({
         ...req.body,
-        created_by: req.user?.id || req.body?.created_by || null,
+        created_by: req.user?.id || null,
       });
       return res.status(201).json(result);
     } catch (err) {
@@ -84,7 +89,9 @@ export function createConversionRouter(conversionService) {
     }
   });
 
-  // Side B — Stock Check, Preview & Execute Production
+  // ===========================================================================
+  // SIDE B — STOCK CHECK, PREVIEW & ROLE-BRANCHED SUBMISSION / EXECUTION
+  // ===========================================================================
   router.get('/stock-check', async (req, res) => {
     try {
       res.locals.noCache = true;
@@ -102,18 +109,22 @@ export function createConversionRouter(conversionService) {
 
   router.post('/preview', async (req, res) => {
     try {
-      const result = await conversionService.previewProduction(req.body || {});
+      res.locals.noCache = true;
+      const result = await conversionService.previewProduction(req.body || {}, {
+        actor: req.user,
+      });
       return res.status(200).json(result);
     } catch (err) {
       return sendError(res, err);
     }
   });
 
-  router.post('/execute', async (req, res) => {
+  const handleSubmission = async (req, res) => {
     try {
       const idempotencyKey = req.get('Idempotency-Key') || req.body?.idempotency_key || null;
-      const result = await conversionService.executeProduction(req.body || {}, {
+      const result = await conversionService.submitConversion(req.body || {}, {
         idempotencyKey,
+        actor: req.user,
         userId: req.user?.id || null,
       });
       const { replayed, ...body } = result;
@@ -121,16 +132,83 @@ export function createConversionRouter(conversionService) {
     } catch (err) {
       return sendError(res, err);
     }
+  };
+
+  router.post('/submit', handleSubmission);
+  router.post('/execute', handleSubmission);
+
+  // ===========================================================================
+  // SIDE C — ADMIN APPROVAL CENTER (ADMIN / SUPER_ADMIN ONLY)
+  // ===========================================================================
+  router.get('/pending', requireMinRole(ROLES.ADMIN), async (req, res) => {
+    try {
+      res.locals.noCache = true;
+      const result = await conversionService.listPendingConversions({
+        page: req.query.page,
+        limit: req.query.limit,
+        search: req.query.search || '',
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return sendError(res, err);
+    }
   });
 
+  router.get('/pending/:id', requireMinRole(ROLES.ADMIN), async (req, res) => {
+    try {
+      res.locals.noCache = true;
+      const result = await conversionService.getPendingConversionById(req.params.id, {
+        actor: req.user,
+      });
+      return res.status(200).json(result);
+    } catch (err) {
+      return sendError(res, err);
+    }
+  });
+
+  router.post('/pending/:id/approve', requireMinRole(ROLES.ADMIN), async (req, res) => {
+    try {
+      const idempotencyKey = req.get('Idempotency-Key') || req.body?.idempotency_key || null;
+      const result = await conversionService.approvePendingConversion(req.params.id, req.body || {}, {
+        idempotencyKey,
+        actor: req.user,
+      });
+      const { replayed, ...body } = result;
+      return res.status(200).json({ ...body, replayed: Boolean(replayed) });
+    } catch (err) {
+      return sendError(res, err);
+    }
+  });
+
+  router.post('/pending/:id/reject', requireMinRole(ROLES.ADMIN), async (req, res) => {
+    try {
+      const idempotencyKey = req.get('Idempotency-Key') || req.body?.idempotency_key || null;
+      const result = await conversionService.rejectPendingConversion(req.params.id, req.body || {}, {
+        idempotencyKey,
+        actor: req.user,
+      });
+      const { replayed, ...body } = result;
+      return res.status(200).json({ ...body, replayed: Boolean(replayed) });
+    } catch (err) {
+      return sendError(res, err);
+    }
+  });
+
+  // ===========================================================================
+  // SIDE D — ROLE-SCOPED CONVERSION HISTORY
+  // ===========================================================================
   router.get('/records', async (req, res) => {
     try {
+      res.locals.noCache = true;
       const result = await conversionService.listRecords({
         page: req.query.page,
         limit: req.query.limit,
-        status: req.query.status || 'COMPLETED',
+        status: req.query.status || 'ALL',
+        search: req.query.search || '',
+        created_by: req.query.created_by,
         date_from: req.query.date_from,
         date_to: req.query.date_to,
+        actor: req.user,
       });
       return res.status(200).json(result);
     } catch (err) {
@@ -140,7 +218,10 @@ export function createConversionRouter(conversionService) {
 
   router.get('/records/:id', async (req, res) => {
     try {
-      const result = await conversionService.getRecordById(req.params.id);
+      res.locals.noCache = true;
+      const result = await conversionService.getRecordById(req.params.id, {
+        actor: req.user,
+      });
       return res.status(200).json(result);
     } catch (err) {
       return sendError(res, err);
@@ -156,7 +237,11 @@ export function createProductionAliasRouter(conversionService) {
 
   router.get('/templates', async (req, res) => {
     try {
-      const result = await conversionService.listTemplates({ status: 'ACTIVE', limit: 200 });
+      const result = await conversionService.listTemplates({
+        status: 'ACTIVE',
+        limit: 200,
+        actor: req.user,
+      });
       return res.status(200).json(result);
     } catch (err) {
       return sendError(res, err);
@@ -165,12 +250,14 @@ export function createProductionAliasRouter(conversionService) {
 
   router.post('/calculate', async (req, res) => {
     try {
+      res.locals.noCache = true;
       if (!Array.isArray(req.body?.production_plan)) {
         return res.status(400).json({ success: false, message: 'production_plan array is required' });
       }
-      const result = await conversionService.previewProduction({
-        production_plan: req.body.production_plan,
-      });
+      const result = await conversionService.previewProduction(
+        { production_plan: req.body.production_plan },
+        { actor: req.user },
+      );
       return res.status(200).json(result);
     } catch (err) {
       return sendError(res, err);
@@ -180,11 +267,14 @@ export function createProductionAliasRouter(conversionService) {
   router.post('/execute', async (req, res) => {
     try {
       if (!Array.isArray(req.body?.production_plan) || req.body.production_plan.length === 0) {
-        return res.status(400).json({ success: false, message: 'production_plan array is required and cannot be empty' });
+        return res
+          .status(400)
+          .json({ success: false, message: 'production_plan array is required and cannot be empty' });
       }
       const idempotencyKey = req.get('Idempotency-Key') || req.body?.idempotency_key || null;
-      const result = await conversionService.executeProduction(req.body || {}, {
+      const result = await conversionService.submitConversion(req.body || {}, {
         idempotencyKey,
+        actor: req.user,
         userId: req.user?.id || null,
       });
       const { replayed, ...body } = result;
@@ -196,12 +286,14 @@ export function createProductionAliasRouter(conversionService) {
 
   router.get('/history', async (req, res) => {
     try {
+      res.locals.noCache = true;
       const result = await conversionService.listRecords({
         page: req.query.page,
         limit: req.query.limit,
-        status: 'COMPLETED',
+        status: req.query.status || 'COMPLETED',
         date_from: req.query.date_from,
         date_to: req.query.date_to,
+        actor: req.user,
       });
       return res.status(200).json(result);
     } catch (err) {

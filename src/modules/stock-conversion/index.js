@@ -1,24 +1,33 @@
-import { ConversionTemplate } from '../../models/conversion-template.model.js';
-import { ConversionRecord } from '../../models/conversion-record.model.js';
-import { createConversionService } from './conversion.service.js';
-import { createConversionRouter, createProductionAliasRouter } from './conversion.routes.js';
-
 let associationsInitialized = false;
+let routeFactories = null;
 
 /**
  * Self-contained optional Stock Conversion & Production module.
  *
  * Depends ONLY on public interfaces of foundational modules (`catalog` and
- * `inventory-core`). Disabling or removing this module from `modules/index.js`
- * (or setting `DISABLED_MODULES=stock-conversion`) leaves all other modules,
- * models, associations, and routes functioning without side effects.
+ * `inventory-core`). Models, services, and routers are imported lazily inside
+ * `initialize()` so setting `DISABLED_MODULES=stock-conversion` avoids
+ * registering conversion models or creating conversion tables on fresh DBs.
  */
 export const stockConversionModule = {
   name: 'stock-conversion',
   foundational: false,
-  dependsOn: ['catalog', 'inventory-core'],
+  dependsOn: ['auth-users', 'catalog', 'inventory-core'],
 
   async initialize(context) {
+    const [
+      { ConversionTemplate },
+      { ConversionRecord },
+      { createConversionService },
+      routesMod,
+    ] = await Promise.all([
+      import('../../models/conversion-template.model.js'),
+      import('../../models/conversion-record.model.js'),
+      import('./conversion.service.js'),
+      import('./conversion.routes.js'),
+    ]);
+    routeFactories = routesMod;
+
     if (!associationsInitialized) {
       if (!ConversionRecord.associations?.template) {
         ConversionRecord.belongsTo(ConversionTemplate, {
@@ -35,11 +44,13 @@ export const stockConversionModule = {
       associationsInitialized = true;
     }
 
+    const authUsersApi = context.getService('auth-users');
     const catalogApi = context.getService('catalog');
     const inventoryCoreApi = context.getService('inventory-core');
 
     return createConversionService({
       sequelize: context.sequelize,
+      authUsersApi,
       catalogApi,
       inventoryCoreApi,
     });
@@ -47,8 +58,8 @@ export const stockConversionModule = {
 
   registerRoutes(app, context) {
     const conversionService = context.getService('stock-conversion');
-    app.use('/conversion', createConversionRouter(conversionService));
-    app.use('/production', createProductionAliasRouter(conversionService));
+    app.use('/conversion', routeFactories.createConversionRouter(conversionService));
+    app.use('/production', routeFactories.createProductionAliasRouter(conversionService));
   },
 };
 

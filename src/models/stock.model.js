@@ -40,7 +40,7 @@ export const Stock = sequelize.define('Stock', {
         allowNull: true
     },
     cost: {
-        type: DataTypes.DECIMAL(12, 2),
+        type: DataTypes.DECIMAL(18, 4),
         allowNull: false,
         defaultValue: 0
     },
@@ -49,9 +49,13 @@ export const Stock = sequelize.define('Stock', {
         allowNull: true
     },
     qty: {
-        type: DataTypes.FLOAT,
+        type: DataTypes.DECIMAL(18, 4),
         allowNull: false,
-        defaultValue: 0
+        defaultValue: 0,
+        get() {
+            const raw = this.getDataValue('qty');
+            return raw === null || raw === undefined ? raw : Number(raw);
+        },
     },
     unit: {
         type: DataTypes.STRING,
@@ -109,6 +113,14 @@ export const Stock = sequelize.define('Stock', {
     },
     inventory_transaction_id: { type: DataTypes.INTEGER, allowNull: true },
     inventory_transaction_line_id: { type: DataTypes.INTEGER, allowNull: true },
+    conversion_record_id: { type: DataTypes.INTEGER, allowNull: true },
+    conversion_movement_slot: { type: DataTypes.STRING(128), allowNull: true },
+    // Sales-refund lineage (columns added by 20261208_011); unique per restock event.
+    sales_refund_id: { type: DataTypes.INTEGER, allowNull: true },
+    sales_refund_line_id: { type: DataTypes.INTEGER, allowNull: true },
+    sales_refund_event_id: { type: DataTypes.INTEGER, allowNull: true },
+    reversal_of_stock_id: { type: DataTypes.INTEGER, allowNull: true },
+    entry_kind: { type: DataTypes.STRING(32), allowNull: true, defaultValue: 'ORIGINAL' },
     status: {
         type: DataTypes.STRING,
         allowNull: false,

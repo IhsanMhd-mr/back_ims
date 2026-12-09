@@ -10,7 +10,6 @@ router.post('/create', InventoryTransactionController.create);
 router.get('/getAll', InventoryTransactionController.getAll);
 router.get('/pending', InventoryTransactionController.getPending);
 router.get('/type/grn', InventoryTransactionController.getGRN);
-router.get('/type/customer-return', InventoryTransactionController.getCustomerReturns);
 router.get('/type/vendor-return', InventoryTransactionController.getVendorReturns);
 router.get('/type/wastage', InventoryTransactionController.getWastage);
 router.get('/type/adjustment', InventoryTransactionController.getAdjustments);

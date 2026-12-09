@@ -74,6 +74,9 @@ export const Bill = sequelize.define(
       type: DataTypes.INTEGER,
       allowNull: true,
     },
+    // Rejection attribution retained (no generic/bill audit table exists; approval actor lives on stock_records.createdBy).
+    rejected_by: { type: DataTypes.INTEGER, allowNull: true },
+    rejected_at: { type: DataTypes.DATE, allowNull: true },
   },
   {
     tableName: "bills",

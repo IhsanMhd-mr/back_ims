@@ -48,10 +48,11 @@ const CustomerController = {
     }
   },
 
-  // Simplified getAll for dropdowns - returns just id, company_name, unique_id
+  // Simplified getAll for dropdowns / customer search - returns id, company_name, unique_id, contact_no
   getAllDropdown: async (req, res) => {
     try {
-      const result = await CustomerRepo.getAllSimplified();
+      const q = String(req.query.q || req.query.search || '').trim();
+      const result = await CustomerRepo.getAllSimplified({ q });
       if (result.success) return res.status(200).json(result);
       return res.status(400).json(result);
     } catch (err) {

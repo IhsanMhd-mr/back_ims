@@ -34,6 +34,7 @@ router.get('/summary/cumulative-month', StockSummaryController.getCumulativeMont
 
 router.post('/current-values/refresh', StockValueController.refresh);
 
+router.post('/opening', requireMinRole(ROLES.ADMIN), StockController.createOpeningStock);
 router.post('/add', requireMinRole(ROLES.ADMIN), StockController.create);
 router.post('/bulk', requireMinRole(ROLES.ADMIN), StockController.bulkCreate);
 router.post('/adjust', requireMinRole(ROLES.ADMIN), StockController.adjust);

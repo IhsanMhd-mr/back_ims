@@ -6,15 +6,17 @@ const router = express.Router();
 
 router.use(authMiddleware);
 
+router.post('/check-availability', BillController.checkAvailability);
 router.post('/add', BillController.create);
 router.get('/getAll', BillController.getAll);
 router.get('/getByNumber/:bill_number', BillController.getByNumber);
 router.get('/get/:id', BillController.getById);
 router.put('/put/:id', BillController.update);
-router.post('/:id/approve', BillController.approve);
+router.post('/:id/approve', requireMinRole(ROLES.ADMIN), BillController.approve);
 router.post('/:id/cancel', BillController.cancel);
-router.post('/:id/reject', BillController.reject);
-router.patch('/status_handle/:id/:status', BillController.statusHandle);
+router.post('/:id/reject', requireMinRole(ROLES.ADMIN), BillController.reject);
+router.patch('/:id/payment-status', BillController.updatePaymentStatus);
+router.patch('/status_handle/:id/:status', requireMinRole(ROLES.ADMIN), BillController.statusHandle);
 router.delete('/admin_delete/:id', requireMinRole(ROLES.ADMIN), BillController.delete);
 
 export default router;

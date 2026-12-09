@@ -62,6 +62,16 @@ const CurrentInventoryController = {
     } catch (error) { return failure(res, error); }
   },
 
+  async getWarnings(req, res) {
+    try {
+      res.locals.noCache = true;
+      const data = await CurrentInventoryService.getOperationalWarnings({
+        role: req.user?.normalizedRole || req.user?.role || 'USER',
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (error) { return failure(res, error); }
+  },
+
   async getMaterialSkuGroups(req, res) {
     try {
       res.locals.noCache = true;

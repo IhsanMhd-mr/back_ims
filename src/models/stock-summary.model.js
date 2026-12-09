@@ -13,10 +13,10 @@ export const StockMonthlySummary = sequelize.define(
     variant_id: { type: DataTypes.STRING, allowNull: true },
     item_name: { type: DataTypes.TEXT, allowNull: true },
 
-    opening_qty: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
-    in_qty: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
-    out_qty: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
-    closing_qty: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0 },
+    opening_qty: { type: DataTypes.DECIMAL(18, 4), allowNull: false, defaultValue: 0 },
+    in_qty: { type: DataTypes.DECIMAL(18, 4), allowNull: false, defaultValue: 0 },
+    out_qty: { type: DataTypes.DECIMAL(18, 4), allowNull: false, defaultValue: 0 },
+    closing_qty: { type: DataTypes.DECIMAL(18, 4), allowNull: false, defaultValue: 0 },
 
     opening_value: { type: DataTypes.DECIMAL(18, 2), allowNull: false, defaultValue: 0 },
     in_value: { type: DataTypes.DECIMAL(18, 2), allowNull: false, defaultValue: 0 },

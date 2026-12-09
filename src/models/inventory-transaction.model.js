@@ -24,7 +24,7 @@ export const InventoryTransactionHistory = sequelize.define(
       type: DataTypes.STRING,
       allowNull: false,
       validate: {
-        isIn: [['GRN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'WASTAGE', 'ADJUSTMENT']],
+        isIn: [['GRN', 'VENDOR_RETURN', 'WASTAGE', 'ADJUSTMENT']],
       },
       comment: 'Type of inventory transaction',
     },

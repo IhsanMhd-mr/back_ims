@@ -3,7 +3,7 @@ import { Stock, refreshCurrentValueBulk } from '../../models/stock.model.js';
 import { StockBatchAllocation } from '../../models/stock-batch-allocation.model.js';
 import { Product } from '../../models/product.model.js';
 import { Material } from '../../models/mat.model.js';
-import { roundQty, subQty, addQty, roundMoney } from '../../core/precision.js';
+import { roundQty, subQty, addQty, roundUnitCost } from '../../core/precision.js';
 
 export class InventoryCoreError extends Error {
   constructor(message, status = 400, code = 'INVENTORY_CORE_ERROR', details = undefined) {
@@ -317,7 +317,7 @@ export const InventoryCoreService = {
       itemType: row.itemType,
       batchNumber: row.batchNumber,
       receivedDate: row.receivedDate,
-      cost: roundMoney(row.cost),
+      cost: roundUnitCost(row.cost),
       receivedQuantity: roundQty(row.receivedQuantity),
       remainingQuantity: roundQty(row.remainingQuantity),
       unit: row.unit,
@@ -412,7 +412,7 @@ export const InventoryCoreService = {
     }
 
     const unmatchedQty = remainingNeeded > 0 ? remainingNeeded : 0;
-    const resolvedFallbackCost = roundMoney(fallbackCost || outboundStockRecord.cost || 0);
+    const resolvedFallbackCost = roundUnitCost(fallbackCost || outboundStockRecord.cost || 0);
 
     if (unmatchedQty > 0) {
       allocationPayloads.push({
@@ -441,7 +441,7 @@ export const InventoryCoreService = {
 
     const totalQty = roundQty(outboundStockRecord.qty);
     const effectiveUnitCost =
-      totalQty > 0 ? roundMoney(weightedCostSum / totalQty) : resolvedFallbackCost;
+      totalQty > 0 ? roundUnitCost(weightedCostSum / totalQty) : resolvedFallbackCost;
 
     const updates = {};
     if (outboundStockRecord.source_batch_id !== singleMatchedBatchId) {
@@ -458,7 +458,7 @@ export const InventoryCoreService = {
       allocations: createdAllocations,
       matchedQty: matchedQtySum,
       unmatchedQty,
-      totalCost: roundMoney(weightedCostSum),
+      totalCost: roundUnitCost(weightedCostSum),
     };
   },
 
@@ -574,6 +574,26 @@ export const InventoryCoreService = {
       },
     );
 
+    const mappedBatches = batchRows.map((b) => ({
+      id: Number(b.id),
+      batch_number: b.batch_number,
+      qty: roundQty(b.remaining_qty),
+      cost: roundUnitCost(b.cost),
+      date: b.date,
+    }));
+
+    const openBatchesTotalQty = roundQty(
+      mappedBatches.reduce((sum, b) => sum + Number(b.qty || 0), 0),
+    );
+    const openBatchesTotalValue = mappedBatches.reduce(
+      (sum, b) => sum + Number(b.qty || 0) * Number(b.cost || 0),
+      0,
+    );
+    const referenceWeightedAvgUnitCost =
+      openBatchesTotalQty > 0
+        ? roundUnitCost(openBatchesTotalValue / openBatchesTotalQty)
+        : null;
+
     return {
       success: true,
       sku,
@@ -582,14 +602,42 @@ export const InventoryCoreService = {
       available_qty: availableQty,
       unit: summaryRows[0]?.unit || catalogUnit || 'pcs',
       item_type: summaryRows[0]?.item_type || resolvedType || itemType,
-      batches: batchRows.map((b) => ({
-        id: Number(b.id),
-        batch_number: b.batch_number,
-        qty: roundQty(b.remaining_qty),
-        cost: roundMoney(b.cost),
-        date: b.date,
-      })),
+      reference_weighted_avg_unit_cost: referenceWeightedAvgUnitCost,
+      reference_only: true,
+      batches: mappedBatches,
     };
+  },
+
+  /**
+   * Read-only lookup of active stock movements and FIFO/UNMATCHED batch allocations
+   * created by a specific conversion record.
+   */
+  async getMovementsByConversionRecordId(conversionRecordId, { transaction } = {}) {
+    const recId = Number(conversionRecordId);
+    if (!Number.isInteger(recId) || recId <= 0) return [];
+
+    const rows = await Stock.findAll({
+      where: {
+        conversion_record_id: recId,
+        status: 'ACTIVE',
+      },
+      include: Stock.associations?.batchAllocations
+        ? [
+            {
+              model: StockBatchAllocation,
+              as: 'batchAllocations',
+              required: false,
+            },
+          ]
+        : [],
+      order: [
+        ['movement_type', 'DESC'],
+        ['id', 'ASC'],
+      ],
+      ...(transaction ? { transaction } : {}),
+    });
+
+    return rows.map((r) => (typeof r.toJSON === 'function' ? r.toJSON() : r));
   },
 
   refreshCurrentValues: refreshCurrentValueBulk,

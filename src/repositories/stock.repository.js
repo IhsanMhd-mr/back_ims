@@ -1,6 +1,47 @@
 import { Stock, refreshCurrentValue, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { StockAdjustment } from '../models/stock-adjustment.model.js';
 import { Op } from 'sequelize';
+import InventoryCoreService from '../modules/inventory-core/inventoryCore.service.js';
+
+// Serialize a mutation of an existing ledger row against every other stock
+// movement for the same catalogue identity (same helper/order used by GRN,
+// Initial Stock, conversion, refunds and bills: MATERIAL asc then PRODUCT asc).
+// Historical rows may belong to an inactive/deleted catalogue item; in that case
+// the helper rejects with *_UNAVAILABLE, so we still take the row lock directly
+// (paranoid:false) rather than skipping serialization or blocking the edit.
+const lockStockIdentity = async (row, transaction) => {
+    const item_type = String(row.item_type || '').toUpperCase();
+    const fk_id = Number(row.fk_id);
+    try {
+        await InventoryCoreService.lockCatalogIdentities([{ item_type, fk_id }], transaction);
+    } catch (err) {
+        if (err?.code !== 'MATERIAL_UNAVAILABLE' && err?.code !== 'PRODUCT_UNAVAILABLE') throw err;
+        const Model = item_type === 'MATERIAL' ? Stock.sequelize.models.Material : Stock.sequelize.models.Product;
+        await Model.findByPk(fk_id, { paranoid: false, transaction, lock: transaction.LOCK.UPDATE });
+    }
+};
+
+// Runs mutator(lockedStockRow, transaction) inside one transaction with the
+// catalogue identity locked first and the ledger row re-read FOR UPDATE.
+const mutateLockedStock = async (id, { paranoid = true, notFound = 'Stock not found' } = {}, mutator) => {
+    const t = await Stock.sequelize.transaction();
+    try {
+        const probe = await Stock.findByPk(id, { paranoid, transaction: t });
+        if (!probe) { await t.rollback(); return { success: false, message: notFound }; }
+        await lockStockIdentity(probe, t);
+        const stock = await Stock.findByPk(id, { paranoid, transaction: t, lock: t.LOCK.UPDATE });
+        if (!stock) { await t.rollback(); return { success: false, message: notFound }; }
+        const result = await mutator(stock, t);
+        if (result && result.success === false) { await t.rollback(); return result; }
+        // Keep stock_current_values consistent with the mutated ledger row (status/qty/delete).
+        await refreshCurrentValue({ item_type: stock.item_type, fk_id: stock.fk_id }, { transaction: t });
+        await t.commit();
+        return result;
+    } catch (error) {
+        await t.rollback();
+        return { success: false, message: error.message };
+    }
+};
 
 const StockRepo = {
     createStockEntry: async (stockData) => {
@@ -116,10 +157,9 @@ const StockRepo = {
         }
     },
 
-    updateStock: async (id, updateData) => {
-        try {
-            const stock = await Stock.findByPk(id);
-            if (!stock) return { success: false, message: 'Stock not found' };
+    updateStock: async (id, updateData) =>
+        mutateLockedStock(id, {}, async (stock, t) => {
+            {
 
             // Prevent changing product_id accidentally unless explicitly provided
             if (!Object.prototype.hasOwnProperty.call(updateData, 'product_id')) {
@@ -142,48 +182,31 @@ const StockRepo = {
                 return { success: false, message: 'Invalid cost value' };
             }
 
-            await stock.update(updateData);
+            await stock.update(updateData, { transaction: t });
             return { success: true, data: stock, message: 'Stock updated successfully' };
-        } catch (error) {
-            return { success: false, message: error.message };
-        }
-    },
+            }
+        }),
 
-    updateStockStatus: async (id, status) => {
-        try {
-            const stock = await Stock.findByPk(id);
-            if (!stock) return { success: false, message: 'Stock not found' };
-            await stock.update({ status });
+    updateStockStatus: async (id, status) =>
+        mutateLockedStock(id, {}, async (stock, t) => {
+            await stock.update({ status }, { transaction: t });
             return { success: true, data: stock, message: 'Stock status updated successfully' };
-        } catch (error) {
-            return { success: false, message: error.message };
-        }
-    },
+        }),
 
     // Soft-delete: sets status='DELETED' and lets paranoid handle deletedAt if needed
-    deleteStock: async (id, deletedBy = null) => {
-        try {
-            const stock = await Stock.findByPk(id);
-            if (!stock) return { success: false, message: 'Stock record not found' };
-            await stock.update({ status: 'DELETED', deletedBy });
-            await stock.destroy(); // with paranoid:true it sets deletedAt
+    deleteStock: async (id, deletedBy = null) =>
+        mutateLockedStock(id, { notFound: 'Stock record not found' }, async (stock, t) => {
+            await stock.update({ status: 'DELETED', deletedBy }, { transaction: t });
+            await stock.destroy({ transaction: t }); // with paranoid:true it sets deletedAt
             return { success: true, message: 'Stock soft-deleted successfully' };
-        } catch (error) {
-            return { success: false, message: error.message };
-        }
-    },
+        }),
 
     // Hard delete for admin
-    hardDeleteStock: async (id) => {
-        try {
-            const stock = await Stock.findByPk(id, { paranoid: false });
-            if (!stock) return { success: false, message: 'Stock not found' };
-            await stock.destroy({ force: true });
+    hardDeleteStock: async (id) =>
+        mutateLockedStock(id, { paranoid: false }, async (stock, t) => {
+            await stock.destroy({ force: true, transaction: t });
             return { success: true, message: 'Stock permanently deleted' };
-        } catch (error) {
-            return { success: false, message: error.message };
-        }
-    },
+        }),
 
 
     getSKUlist: async () => {
@@ -403,25 +426,24 @@ const StockRepo = {
 
     // Create a stock adjustment record (positive or negative qty) with a note
     adjustStock: async ({ product_id, variant_id, qty, note = '', approver_id = null, createdBy = null, movement_type = 'IN', source = 'ADJUSTMENT' }) => {
+        const t = await Stock.sequelize.transaction();
         try {
             // Resolve product_id if variant_id provided
             let pid = product_id;
             if ((!pid || pid === 0) && variant_id) {
-                const prod = await Stock.sequelize.models.Product.findOne({ where: { variant_id } });
-                if (!prod) return { success: false, message: 'Product (variant_id) not found' };
+                const prod = await Stock.sequelize.models.Product.findOne({ where: { variant_id }, transaction: t });
+                if (!prod) { await t.rollback(); return { success: false, message: 'Product (variant_id) not found' }; }
                 pid = prod.id;
             }
-            if (!pid) return { success: false, message: 'product_id or variant_id is required' };
-            const rec = await Stock.create({ product_id: pid, qty, description: note, approver_id, createdBy, movement_type, source });
-            // create adjustment audit row
-            try {
-                await StockAdjustment.create({ stock_id: rec.id, product_id: pid, variant_id: variant_id || null, qty, note, adjusted_by: approver_id, createdBy });
-            } catch (errAdj) {
-                // non-fatal: log and continue
-                console.error('[StockRepo] adjustStock - StockAdjustment create failed:', errAdj.message);
-            }
+            if (!pid) { await t.rollback(); return { success: false, message: 'product_id or variant_id is required' }; }
+            await InventoryCoreService.lockCatalogIdentities([{ item_type: 'PRODUCT', fk_id: pid }], t);
+            const rec = await Stock.create({ product_id: pid, qty, description: note, approver_id, createdBy, movement_type, source }, { transaction: t });
+            // adjustment audit row (same transaction: a failure here rolls the movement back too)
+            await StockAdjustment.create({ stock_id: rec.id, product_id: pid, variant_id: variant_id || null, qty, note, adjusted_by: approver_id, createdBy }, { transaction: t });
+            await t.commit();
             return { success: true, data: rec, message: 'Stock adjusted' };
         } catch (error) {
+            await t.rollback();
             return { success: false, message: error.message };
         }
     },
@@ -436,6 +458,18 @@ const StockRepo = {
             // Resolve produced product id
             const produced = await Stock.sequelize.models.Product.findOne({ where: { variant_id: product_variant }, transaction: t });
             if (!produced) { await t.rollback(); return { success: false, message: 'Produced product not found' }; }
+
+            // Lock every involved identity up-front (PRODUCT ids ascending) before any write.
+            {
+                const variants = [...new Set(materials.map((m) => m.variant_id || m.product_id).filter(Boolean))];
+                const matRows = variants.length
+                    ? await Stock.sequelize.models.Product.findAll({ where: { variant_id: variants }, attributes: ['id'], transaction: t })
+                    : [];
+                await InventoryCoreService.lockCatalogIdentities(
+                    [produced.id, ...matRows.map((r) => r.id)].map((id) => ({ item_type: 'PRODUCT', fk_id: id })),
+                    t,
+                );
+            }
 
             // For each material, resolve product and insert negative stock entry
             for (const m of materials) {

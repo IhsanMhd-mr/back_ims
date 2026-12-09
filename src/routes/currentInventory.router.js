@@ -6,6 +6,7 @@ const router = express.Router();
 
 router.use(authMiddleware);
 
+router.get('/warnings', CurrentInventoryController.getWarnings);
 router.get('/current', CurrentInventoryController.getAll);
 router.get('/current/lookup', CurrentInventoryController.lookupProducts);
 router.get('/current/sku-groups', CurrentInventoryController.getSkuGroups);

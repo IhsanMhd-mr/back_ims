@@ -15,6 +15,7 @@ const number = (value) => Number(value || 0);
 const normalizeRow = (row) => ({
   productId: number(row.productId),
   inventoryKey: `PRODUCT:${row.productId}`,
+  variantNo: Number.isInteger(Number(row.variantNo)) ? Number(row.variantNo) : 0,
   variantId: row.variantId,
   sku: row.sku,
   productName: row.productName,
@@ -46,10 +47,13 @@ const snapshotSql = `
   ), snapshot AS (
     SELECT
       p.id AS "productId",
+      p.variant_no AS "variantNo",
       p.variant_id AS "variantId",
       p.sku AS "sku",
       p.name AS "productName",
       p.unit AS "unit",
+      p.memo_unit AS "memoUnit",
+      p.memo_capacity AS "memoCapacity",
       p.mrp AS "currentPrice",
       COALESCE(owned.owned_quantity, 0) AS "ownedQuantity",
       COALESCE(reserved.reserved_quantity, 0) AS "reservedQuantity",
@@ -78,7 +82,7 @@ const snapshotSql = `
   SELECT snapshot.*, COUNT(*) OVER() AS "totalCount"
   FROM snapshot
   WHERE (:inventoryStatus IS NULL OR "inventoryStatus" = :inventoryStatus)
-  ORDER BY "productName" ASC, "productId" ASC
+  ORDER BY "sku" ASC, "variantNo" ASC, "productId" ASC
   LIMIT :limit OFFSET :offset
 `;
 
@@ -187,7 +191,7 @@ const CurrentInventoryService = {
         WHERE item_type = 'MATERIAL' AND status = 'ACTIVE' AND "deletedAt" IS NULL
         GROUP BY fk_id
       )
-      SELECT m.id AS "materialId", m.variant_id AS "variantId", m.sku AS "sku", m.name AS "materialName", m.unit AS "unit",
+      SELECT m.id AS "materialId", m.variant_no AS "variantNo", m.variant_id AS "variantId", m.sku AS "sku", m.name AS "materialName", m.unit AS "unit", m.memo_unit AS "memoUnit", m.memo_capacity AS "memoCapacity",
         COALESCE(owned.owned_quantity, 0) AS "ownedQuantity",
         COALESCE(owned.owned_quantity, 0) AS "availableQuantity",
         CASE WHEN COALESCE(owned.owned_quantity, 0) > 0 THEN 'IN_STOCK'
@@ -196,15 +200,18 @@ const CurrentInventoryService = {
       FROM material m
       LEFT JOIN owned ON owned.fk_id = m.id
       WHERE m.status = 'ACTIVE' AND m.deleted_at IS NULL AND m.id IN (:materialIds)
-      ORDER BY m.name ASC, m.id ASC
+      ORDER BY m.sku ASC, m.variant_no ASC, m.id ASC
     `, { replacements: { materialIds: ids }, type: sequelize.QueryTypes.SELECT });
     return rows.map((row) => ({
       materialId: number(row.materialId),
       inventoryKey: `MATERIAL:${row.materialId}`,
+      variantNo: Number.isInteger(Number(row.variantNo)) ? Number(row.variantNo) : 0,
       variantId: row.variantId,
       sku: row.sku,
       materialName: row.materialName,
       unit: row.unit,
+      memoUnit: row.memoUnit ?? null,
+      memoCapacity: row.memoCapacity ?? null,
       ownedQuantity: roundQty(row.ownedQuantity),
       reservedQuantity: 0,
       availableQuantity: roundQty(row.availableQuantity),
@@ -255,6 +262,123 @@ const CurrentInventoryService = {
       else group.inventoryStatus = 'OUT_OF_STOCK';
     }
     return [...groups.values()];
+  },
+
+  async getOperationalWarnings({ role = 'USER' } = {}) {
+    const isAdminOrAbove = ['ADMIN', 'SUPER_ADMIN'].includes(String(role || '').toUpperCase());
+
+    const [prodNegRows, matNegRows] = await Promise.all([
+      sequelize.query(
+        `WITH owned AS (
+           SELECT fk_id, COALESCE(SUM(CASE WHEN movement_type = 'IN' THEN qty ELSE -qty END), 0) AS owned_qty
+           FROM stock_records
+           WHERE item_type = 'PRODUCT' AND status = 'ACTIVE' AND "deletedAt" IS NULL
+           GROUP BY fk_id
+         ), reserved AS (
+           SELECT fk_id, COALESCE(SUM(quantity), 0) AS reserved_qty
+           FROM bill_allocations
+           WHERE item_type = 'PRODUCT' AND status = 'ACTIVE'
+           GROUP BY fk_id
+         )
+         SELECT p.id AS "fkId", p.sku, p.variant_no AS "variantNo", p.variant_id AS "variantId", p.name, p.memo_unit AS "memoUnit", p.unit,
+                COALESCE(o.owned_qty, 0) AS "ownedQuantity",
+                COALESCE(r.reserved_qty, 0) AS "reservedQuantity",
+                (COALESCE(o.owned_qty, 0) - COALESCE(r.reserved_qty, 0)) AS "availableQuantity"
+         FROM product p
+         LEFT JOIN owned o ON o.fk_id = p.id
+         LEFT JOIN reserved r ON r.fk_id = p.id
+         WHERE p.status = 'ACTIVE' AND p.deleted_at IS NULL
+           AND (
+             COALESCE(o.owned_qty, 0) < 0
+             OR (COALESCE(o.owned_qty, 0) - COALESCE(r.reserved_qty, 0)) < 0
+             OR COALESCE(r.reserved_qty, 0) < 0
+           )
+         ORDER BY p.sku ASC, p.variant_no ASC, p.id ASC`,
+        { type: sequelize.QueryTypes.SELECT },
+      ),
+      sequelize.query(
+        `WITH owned AS (
+           SELECT fk_id, COALESCE(SUM(CASE WHEN movement_type = 'IN' THEN qty ELSE -qty END), 0) AS owned_qty
+           FROM stock_records
+           WHERE item_type = 'MATERIAL' AND status = 'ACTIVE' AND "deletedAt" IS NULL
+           GROUP BY fk_id
+         )
+         SELECT m.id AS "fkId", m.sku, m.variant_no AS "variantNo", m.variant_id AS "variantId", m.name, m.memo_unit AS "memoUnit", m.unit,
+                COALESCE(o.owned_qty, 0) AS "ownedQuantity",
+                0 AS "reservedQuantity",
+                COALESCE(o.owned_qty, 0) AS "availableQuantity"
+         FROM material m
+         LEFT JOIN owned o ON o.fk_id = m.id
+         WHERE m.status = 'ACTIVE' AND m.deleted_at IS NULL
+           AND COALESCE(o.owned_qty, 0) < 0
+         ORDER BY m.sku ASC, m.variant_no ASC, m.id ASC`,
+        { type: sequelize.QueryTypes.SELECT },
+      ),
+    ]);
+
+    const negativeStockItems = [];
+    const integrityIssues = [];
+
+    for (const r of prodNegRows) {
+      const owned = roundQty(r.ownedQuantity);
+      const reserved = roundQty(r.reservedQuantity);
+      const available = roundQty(r.availableQuantity);
+      const item = {
+        key: `neg:PRODUCT:${r.fkId}`,
+        itemType: 'PRODUCT',
+        fkId: Number(r.fkId),
+        sku: r.sku,
+        variantNo: Number(r.variantNo || 0),
+        variantId: r.variantId,
+        name: r.name,
+        memoUnit: r.memoUnit ?? null,
+        unit: r.unit,
+        ownedQuantity: owned,
+        reservedQuantity: reserved,
+        availableQuantity: available,
+      };
+      if (reserved < 0) integrityIssues.push(item);
+      else negativeStockItems.push(item);
+    }
+
+    for (const r of matNegRows) {
+      negativeStockItems.push({
+        key: `neg:MATERIAL:${r.fkId}`,
+        itemType: 'MATERIAL',
+        fkId: Number(r.fkId),
+        sku: r.sku,
+        variantNo: Number(r.variantNo || 0),
+        variantId: r.variantId,
+        name: r.name,
+        memoUnit: r.memoUnit ?? null,
+        unit: r.unit,
+        ownedQuantity: roundQty(r.ownedQuantity),
+        reservedQuantity: 0,
+        availableQuantity: roundQty(r.availableQuantity),
+      });
+    }
+
+    const pendingNotices = [];
+    if (isAdminOrAbove) {
+      const [[counts]] = await sequelize.query(
+        `SELECT
+          (SELECT COUNT(*)::int FROM inventory_transaction_history WHERE status = 'DRAFT' AND deleted_at IS NULL) AS pending_tx,
+          (SELECT COUNT(*)::int FROM bills WHERE status = 'PENDING' AND deleted_at IS NULL) AS pending_bills,
+          (SELECT COUNT(*)::int FROM conversion_records WHERE status = 'PENDING' AND "deletedAt" IS NULL) AS pending_conversions,
+          (SELECT COUNT(*)::int FROM sales_refunds WHERE status IN ('PENDING', 'APPROVED')) AS active_refunds`,
+      );
+      if (counts?.pending_tx > 0) pendingNotices.push({ key: 'pending:tx', label: `${counts.pending_tx} inventory transaction(s) awaiting approval`, path: '/approval/center' });
+      if (counts?.pending_bills > 0) pendingNotices.push({ key: 'pending:bills', label: `${counts.pending_bills} pending bill(s) awaiting approval`, path: '/bills' });
+      if (counts?.pending_conversions > 0) pendingNotices.push({ key: 'pending:conversions', label: `${counts.pending_conversions} conversion(s) awaiting approval`, path: '/conversion/approvals' });
+      if (counts?.active_refunds > 0) pendingNotices.push({ key: 'pending:refunds', label: `${counts.active_refunds} sales refund(s) in progress`, path: '/sales/refund-history' });
+    }
+
+    return {
+      negativeStockItems,
+      integrityIssues,
+      pendingNotices,
+      generatedAt: new Date().toISOString(),
+    };
   },
 };
 

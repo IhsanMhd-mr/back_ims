@@ -58,7 +58,7 @@ const InventoryTransactionController = {
         });
       }
 
-      if (!['GRN', 'CUSTOMER_RETURN', 'VENDOR_RETURN', 'WASTAGE', 'ADJUSTMENT'].includes(transaction_type)) {
+      if (!['GRN', 'VENDOR_RETURN', 'WASTAGE', 'ADJUSTMENT'].includes(transaction_type)) {
         return res.status(400).json({
           success: false,
           message: 'Invalid transaction_type',
@@ -90,7 +90,11 @@ const InventoryTransactionController = {
           });
         }
       }
-      const normalizedLines = await normalizeInventoryTransactionLines(lines, t);
+      const isGrn = transaction_type === 'GRN';
+      const normalizedLines = await normalizeInventoryTransactionLines(lines, t, {
+        defaultItemType: isGrn ? 'MATERIAL' : 'PRODUCT',
+        enforceItemType: null,
+      });
       if (transaction_type === 'ADJUSTMENT') {
         const snapshots = await getInventoryBalanceSnapshots(
           normalizedLines.map((line) => line.source),
@@ -311,7 +315,6 @@ const InventoryTransactionController = {
       // ─────────────────────────────────────────────
       const typeConfig = {
         GRN: { source: 'PURCHASE', movement: 'IN' },
-        CUSTOMER_RETURN: { source: 'CUSTOMER_RETURN', movement: 'IN' },
         VENDOR_RETURN: { source: 'VENDOR_RETURN', movement: 'OUT' },
         WASTAGE: { source: 'WASTAGE', movement: 'OUT' },
         ADJUSTMENT: { source: 'ADJUSTMENT', movement: null },
@@ -329,28 +332,28 @@ const InventoryTransactionController = {
 
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
+        const defaultLineType = transaction.transaction_type === 'GRN' ? 'MATERIAL' : 'PRODUCT';
+        const effectiveType = String(line.type || line.item_type || defaultLineType).toUpperCase();
 
         let productId =
-          Number(line.product_id) ||
           Number(line.fk_id) ||
+          Number(line.material_id) ||
+          Number(line.product_id) ||
           null;
 
+        const fallbackCode = line.material_code || line.product_code || line.sku;
+
         // Fallback: look up by code if ID is missing
-        if (!productId && line.product_code) {
-          // `type` is the canonical identity chosen by the shared picker.
-          // SKU prefixes are display data and cannot safely distinguish a
-          // material from a product.
-          const isProduct = String(line.type || 'PRODUCT').toUpperCase() !== 'MATERIAL';
-          
+        if (!productId && fallbackCode) {
+          const isProduct = effectiveType !== 'MATERIAL';
+
           if (isProduct) {
-            // Try product lookup
-            const productResult = await ProductRepo.getByCode(line.product_code);
+            const productResult = await ProductRepo.getByCode(fallbackCode);
             if (productResult?.success && productResult.data) {
               productId = productResult.data.id;
             }
           } else {
-            // Try material lookup
-            const materialResult = await MaterialRepo.getByCode(line.product_code);
+            const materialResult = await MaterialRepo.getByCode(fallbackCode);
             if (materialResult?.success && materialResult.data) {
               productId = materialResult.data.id;
             }
@@ -358,7 +361,7 @@ const InventoryTransactionController = {
         }
 
         if (!productId) {
-          throw new Error(`Invalid product/material reference at line ${i + 1}: ${line.product_code}`);
+          throw new Error(`Invalid product/material reference at line ${i + 1}: ${fallbackCode}`);
         }
 
         // Determine movement (adjustment logic)
@@ -381,11 +384,11 @@ const InventoryTransactionController = {
         }
 
         stockEntries.push({
-          item_type: line.type || 'PRODUCT',
+          item_type: effectiveType,
           fk_id: productId,
-          sku: line.product_code || line.product_sku,
+          sku: line.material_code || line.material_sku || line.product_code || line.product_sku || line.sku,
           variant_id: line.variant_id || null,
-          item_name: line.product_name,
+          item_name: line.material_name || line.product_name || line.item_name,
           batch_number: line.batch_number || transaction.transaction_number,
           description: transaction.remarks || approval_remarks,
           cost: Number(line.purchase_cost || 0),
@@ -633,31 +636,6 @@ const InventoryTransactionController = {
       return res.status(500).json({
         success: false,
         message: error.message || 'Failed to fetch GRN transactions',
-      });
-    }
-  },
-
-  // Get Customer Return transactions (unapproved + created by user)
-  getCustomerReturns: async (req, res) => {
-    try {
-      res.locals.cacheTags = [CACHE_TAG];
-      const { created_by } = req.query;
-      const transactions = await InventoryTransactionRepo.getAll({
-        transaction_type: 'CUSTOMER_RETURN',
-        ...typeListFilters(req.query),
-        ...(statusFilter(req.query.status) && { status: statusFilter(req.query.status) }),
-        ...(created_by && { created_by }),
-      });
-
-      return res.status(200).json({
-        success: true,
-        data: transactions.rows,
-      });
-    } catch (error) {
-      console.error('[InventoryTransactionController] GetCustomerReturns error:', error);
-      return res.status(500).json({
-        success: false,
-        message: error.message || 'Failed to fetch customer return transactions',
       });
     }
   },

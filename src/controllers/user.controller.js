@@ -38,6 +38,7 @@ const UserController = {
         nic,
         role,
         status,
+        supervisor_code,
       } = req.body || {};
 
       const requestedRole = role || 'user';
@@ -60,6 +61,28 @@ const UserController = {
         });
       }
 
+      let normalizedSupervisorCode;
+      if (supervisor_code !== undefined && supervisor_code !== null && String(supervisor_code).trim() !== '') {
+        const trimmedCode = String(supervisor_code).trim();
+        if (!/^\d{5}$/.test(trimmedCode)) {
+          return res.status(400).json({
+            response_code: 400,
+            success: false,
+            code: 'INVALID_SUPERVISOR_CODE',
+            message: 'Supervisor code must be exactly 5 digits',
+          });
+        }
+        if (![ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(normalizeRole(requestedRole))) {
+          return res.status(400).json({
+            response_code: 400,
+            success: false,
+            code: 'INVALID_SUPERVISOR_CODE_ROLE',
+            message: 'Supervisor code can only be assigned to ADMIN or SUPER_ADMIN users',
+          });
+        }
+        normalizedSupervisorCode = trimmedCode;
+      }
+
       const result = await UserService.registerUser(
         email,
         password,
@@ -67,7 +90,12 @@ const UserController = {
         last_name ?? lastName,
         contact_number ?? contactNumber,
         requestedRole,
-        { nic, status, createdBy: req.user?.id || null },
+        {
+          nic,
+          status,
+          createdBy: req.user?.id || null,
+          ...(normalizedSupervisorCode !== undefined ? { supervisor_code: normalizedSupervisorCode } : {}),
+        },
       );
 
       if (result.status) {
@@ -198,6 +226,33 @@ const UserController = {
           code: 'FORBIDDEN_ROLE_ASSIGNMENT',
           message: 'Only SUPER_ADMIN can assign the SUPER_ADMIN role',
         });
+      }
+
+      const effectiveRole = normalizeRole(payload.role || targetUser.role);
+      const isSupervisorEligible = [ROLES.ADMIN, ROLES.SUPER_ADMIN].includes(effectiveRole);
+      if (payload.supervisor_code !== undefined) {
+        if (payload.supervisor_code === null || String(payload.supervisor_code).trim() === '') {
+          payload.supervisor_code = null;
+        } else {
+          const trimmedCode = String(payload.supervisor_code).trim();
+          if (!/^\d{5}$/.test(trimmedCode)) {
+            return res.status(400).json({
+              success: false,
+              code: 'INVALID_SUPERVISOR_CODE',
+              message: 'Supervisor code must be exactly 5 digits',
+            });
+          }
+          if (!isSupervisorEligible) {
+            return res.status(400).json({
+              success: false,
+              code: 'INVALID_SUPERVISOR_CODE_ROLE',
+              message: 'Supervisor code can only be assigned to ADMIN or SUPER_ADMIN users',
+            });
+          }
+          payload.supervisor_code = trimmedCode;
+        }
+      } else if (payload.role && !isSupervisorEligible) {
+        payload.supervisor_code = null;
       }
 
       if (req.user?.id) payload.updatedBy = req.user.id;

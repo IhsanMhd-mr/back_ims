@@ -13,6 +13,15 @@ export const Material = sequelize.define(
             type: DataTypes.STRING,
             allowNull: false,
         },
+        variant_no: {
+            type: DataTypes.INTEGER,
+            allowNull: false,
+            defaultValue: 0,
+            validate: {
+                isInt: true,
+                min: 0,
+            },
+        },
         variant_id: {
             type: DataTypes.STRING,
             allowNull: false,
@@ -33,17 +42,21 @@ export const Material = sequelize.define(
         },
         mrp: {
             type: DataTypes.DECIMAL(12, 2),
-            allowNull: false,
-            defaultValue: 0
+            allowNull: true,
+            defaultValue: null
         },
         date: {
             type: DataTypes.DATEONLY,
             allowNull: true
         },
         quantity: {
-            type: DataTypes.FLOAT,
-            allowNull: false,
-            defaultValue: 0
+            type: DataTypes.DECIMAL(18, 4),
+            allowNull: true,
+            defaultValue: null,
+            get() {
+                const raw = this.getDataValue('quantity');
+                return raw === null || raw === undefined ? null : Number(raw);
+            },
         },
         unit: {
             type: DataTypes.STRING,
@@ -52,6 +65,16 @@ export const Material = sequelize.define(
         tags: {
             type: DataTypes.STRING,
             allowNull: true
+        },
+        memo_unit: {
+            type: DataTypes.STRING(100),
+            allowNull: true,
+            defaultValue: null
+        },
+        memo_capacity: {
+            type: DataTypes.STRING(120),
+            allowNull: true,
+            defaultValue: null
         },
         status: {
             type: DataTypes.STRING,
@@ -79,7 +102,18 @@ export const Material = sequelize.define(
         tableName: "material",
         underscored: true,
         timestamps: true,
-        paranoid: true // enables soft-deletes via deletedAt
+        paranoid: true, // enables soft-deletes via deletedAt
+        indexes: [
+            {
+                unique: true,
+                fields: ["variant_id"]
+            },
+            {
+                unique: true,
+                fields: ["sku", "variant_no"],
+                name: "idx_material_sku_variant_no"
+            }
+        ]
     }
 );
 

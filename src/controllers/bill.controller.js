@@ -3,7 +3,7 @@ import BillLifecycleService from '../services/billLifecycle.service.js';
 import billStatusConfig from '../constants/billStatus.json' with { type: 'json' };
 
 const BILL_STATUSES = billStatusConfig.billStatuses.map((status) => status.value);
-const userIdFrom = (req) => Number(req.body?.user_id || req.query?.user_id || 0) || null;
+const userIdFrom = (req) => Number(req.user?.id || req.userId || 0) || null;
 const lifecycleFailure = (res, error) => res.status(error.status || 500).json({
   success: false,
   message: error.message || 'Billing lifecycle operation failed',
@@ -30,6 +30,7 @@ const BillController = {
   },
 
   getAll: async (req, res) => {
+    res.locals.noCache = true;
     try {
       const result = await BillRepo.getAll({ page: Number(req.query.page) || 1, limit: Number(req.query.limit) || 50 });
       return res.status(result.success ? 200 : 400).json(result);
@@ -37,11 +38,23 @@ const BillController = {
   },
 
   getById: async (req, res) => {
+    res.locals.noCache = true;
     try {
       const id = Number(req.params.id);
       if (!id) return res.status(400).json({ success: false, message: 'Invalid id' });
       const result = await BillRepo.getById(id);
       return res.status(result.success ? 200 : 404).json(result);
+    } catch (error) { return lifecycleFailure(res, error); }
+  },
+
+  checkAvailability: async (req, res) => {
+    res.locals.noCache = true;
+    try {
+      const result = await BillLifecycleService.checkAvailability({
+        body: req.body || {},
+        userId: userIdFrom(req),
+      });
+      return res.status(200).json({ success: true, data: result });
     } catch (error) { return lifecycleFailure(res, error); }
   },
 
@@ -65,7 +78,11 @@ const BillController = {
 
   approve: async (req, res) => {
     try {
-      const result = await BillLifecycleService.approve({ billId: Number(req.params.id), userId: userIdFrom(req) });
+      const result = await BillLifecycleService.approve({
+        billId: Number(req.params.id),
+        userId: userIdFrom(req),
+        negativeStockAckToken: req.body?.negative_stock_ack_token || null,
+      });
       return res.status(200).json({ success: true, data: result.bill, message: 'Bill completed and stock ownership transferred' });
     } catch (error) { return lifecycleFailure(res, error); }
   },
@@ -81,6 +98,17 @@ const BillController = {
     try {
       const bill = await BillLifecycleService.release({ billId: Number(req.params.id), targetStatus: 'REJECTED', userId: userIdFrom(req) });
       return res.status(200).json({ success: true, data: bill, message: 'Bill rejected and allocation released' });
+    } catch (error) { return lifecycleFailure(res, error); }
+  },
+
+  updatePaymentStatus: async (req, res) => {
+    try {
+      const bill = await BillLifecycleService.updatePaymentStatus({
+        billId: Number(req.params.id),
+        paymentStatus: req.body?.payment_status,
+        userId: userIdFrom(req),
+      });
+      return res.status(200).json({ success: true, data: bill, message: 'Payment status updated' });
     } catch (error) { return lifecycleFailure(res, error); }
   },
 

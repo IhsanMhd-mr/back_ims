@@ -7,9 +7,11 @@ import { Stock, refreshCurrentValueBulk } from '../models/stock.model.js';
 import { BillAllocation } from '../models/bill-allocation.model.js';
 import InventoryCoreService from '../modules/inventory-core/inventoryCore.service.js';
 import IdempotencyService from '../core/idempotency.service.js';
-import { roundQty, roundMoney } from '../core/precision.js';
+import { createNegativeStockAckToken, verifyNegativeStockAckToken } from '../core/negativeStockAck.js';
+import { roundQty, roundMoney, subQty, addQty, parseUserQty3 } from '../core/precision.js';
 
 const INVENTORY_TYPE = 'PRODUCT';
+const ALLOWED_PAYMENT_STATUSES = ['UNPAID', 'PAID', 'PARTIAL'];
 
 class LifecycleError extends Error {
   constructor(message, status = 400, code = 'BILL_LIFECYCLE_ERROR', details = undefined) {
@@ -19,6 +21,19 @@ class LifecycleError extends Error {
     this.details = details;
   }
 }
+
+const normalizePaymentStatus = (value, fallback = 'UNPAID') => {
+  if (value === undefined || value === null || String(value).trim() === '') return fallback;
+  const normalized = String(value).trim().toUpperCase();
+  if (!ALLOWED_PAYMENT_STATUSES.includes(normalized)) {
+    throw new LifecycleError(
+      `Invalid payment_status "${value}". Must be UNPAID, PAID, or PARTIAL`,
+      400,
+      'INVALID_PAYMENT_STATUS',
+    );
+  }
+  return normalized;
+};
 
 const toNumber = (value, field) => {
   const number = Number(value);
@@ -71,8 +86,12 @@ async function resolveBillLines(rawProducts, transaction) {
     if (!product || product.status !== 'ACTIVE') {
       throw new LifecycleError(`Product not found or inactive for line ${index + 1}`, 409, 'PRODUCT_UNAVAILABLE');
     }
-    const quantity = roundQty(toNumber(raw.quantity ?? raw.qty, `Line ${index + 1} quantity`));
-    if (quantity <= 0) throw new LifecycleError(`Line ${index + 1} quantity must be greater than zero`);
+    let quantity;
+    try {
+      quantity = parseUserQty3(raw.quantity ?? raw.qty, `Line ${index + 1} quantity`, { allowZero: false });
+    } catch (err) {
+      throw new LifecycleError(err.message, err.status || 400, err.code || 'BILL_LIFECYCLE_ERROR');
+    }
     const unitPrice = raw.unit_price == null
       ? roundMoney(product.mrp || 0)
       : roundMoney(toNumber(raw.unit_price, `Line ${index + 1} unit_price`));
@@ -109,10 +128,11 @@ function billTotals(lines, billDiscountPercent) {
 }
 
 async function findIdempotentBill(idempotencyKey, body, transaction) {
+  const { negative_stock_ack_token: _tok, ...idempotentBody } = body || {};
   const existing = await IdempotencyService.findReplay({
     operation: 'CREATE_BILL',
     idempotencyKey,
-    payload: body,
+    payload: idempotentBody,
     transaction,
   }).catch((err) => {
     throw new LifecycleError(err.message, err.status || 409, err.code || 'IDEMPOTENCY_KEY_REUSED');
@@ -129,10 +149,56 @@ async function findIdempotentBill(idempotencyKey, body, transaction) {
 const BillLifecycleService = {
   LifecycleError,
 
+  async checkAvailability({ body, userId = null }) {
+    const lines = await resolveBillLines(Array.isArray(body?.products) ? body.products : body?.items);
+    const requirements = requirementsFromLines(lines);
+    const balances = await InventoryCoreService.getBalances(
+      [...requirements.keys()].map((id) => ({ item_type: INVENTORY_TYPE, fk_id: id })),
+    );
+    const lineMetaByProd = new Map(lines.map((l) => [l.product_id, l]));
+    const items = [];
+    const shortages = [];
+    for (const [productId, reqQty] of requirements.entries()) {
+      const bal = balances.get(`${INVENTORY_TYPE}:${productId}`) || { owned: 0, reserved: 0, available: 0 };
+      const meta = lineMetaByProd.get(productId);
+      const resulting = subQty(bal.available, reqQty);
+      const row = {
+        product_id: productId,
+        sku: meta?.sku,
+        variant_id: meta?.variant_id,
+        product_name: meta?.product_name,
+        unit: meta?.unit || 'pcs',
+        owned_qty: bal.owned,
+        reserved_qty: bal.reserved,
+        available_qty: bal.available,
+        requested_qty: reqQty,
+        resulting_qty: resulting,
+        is_negative: resulting < 0,
+      };
+      items.push(row);
+      if (resulting < 0) shortages.push(row);
+    }
+    const ack = shortages.length > 0
+      ? createNegativeStockAckToken({
+          actorId: userId,
+          operation: 'SUBMIT_PENDING_BILL',
+          items: [...requirements.entries()].map(([id, qty]) => ({ item_type: INVENTORY_TYPE, fk_id: id, qty })),
+          shortages,
+        })
+      : null;
+    return {
+      has_negative_sale: shortages.length > 0,
+      items,
+      shortages,
+      negative_stock_ack_token: ack?.token || null,
+      negative_stock_ack_expires_at: ack?.expiresAt || null,
+    };
+  },
+
   /**
    * Creates a PENDING bill and reserves active BillAllocations.
-   * Negative aggregate inventory is allowed by business rule — insufficient
-   * available stock never blocks legitimate sales.
+   * Negative aggregate inventory is allowed by business rule, but requires
+   * explicit negative-stock acknowledgement when resulting available < 0.
    */
   async create({ body, userId = null, idempotencyKey = null }) {
     return sequelize.transaction(async (transaction) => {
@@ -149,6 +215,53 @@ const BillLifecycleService = {
       const replayAfterLock = await findIdempotentBill(idempotencyKey, body, transaction);
       if (replayAfterLock) return { bill: replayAfterLock, replayed: true };
 
+      const balances = await InventoryCoreService.getBalances(
+        [...requirements.keys()].map((id) => ({ item_type: INVENTORY_TYPE, fk_id: id })),
+        transaction,
+      );
+      const lineMetaByProd = new Map(lines.map((l) => [l.product_id, l]));
+      const shortages = [];
+      for (const [productId, reqQty] of requirements.entries()) {
+        const bal = balances.get(`${INVENTORY_TYPE}:${productId}`) || { owned: 0, reserved: 0, available: 0 };
+        const resulting = subQty(bal.available, reqQty);
+        if (resulting < 0) {
+          const meta = lineMetaByProd.get(productId);
+          shortages.push({
+            product_id: productId,
+            sku: meta?.sku,
+            variant_id: meta?.variant_id,
+            product_name: meta?.product_name,
+            available_qty: bal.available,
+            requested_qty: reqQty,
+            resulting_qty: resulting,
+          });
+        }
+      }
+
+      if (shortages.length > 0) {
+        const ackParams = {
+          actorId: userId,
+          operation: 'SUBMIT_PENDING_BILL',
+          items: [...requirements.entries()].map(([id, qty]) => ({ item_type: INVENTORY_TYPE, fk_id: id, qty })),
+          shortages,
+        };
+        const check = verifyNegativeStockAckToken(body.negative_stock_ack_token, ackParams);
+        if (!check.valid) {
+          const fresh = createNegativeStockAckToken(ackParams);
+          throw new LifecycleError(
+            'NEGATIVE SALE NOTICE: This sale will result in negative stock. Confirmation is required.',
+            409,
+            'NEGATIVE_STOCK_CONFIRMATION_REQUIRED',
+            {
+              reason: check.reason,
+              shortages,
+              negative_stock_ack_token: fresh.token,
+              negative_stock_ack_expires_at: fresh.expiresAt,
+            },
+          );
+        }
+      }
+
       const totals = billTotals(lines, body.discount_percent);
       const bill = await Bill.create({
         bill_number: `BILL-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
@@ -156,7 +269,7 @@ const BillLifecycleService = {
         date: body.date ? new Date(body.date) : new Date(),
         ...totals,
         status: 'PENDING',
-        payment_status: body.payment_status || 'UNPAID',
+        payment_status: normalizePaymentStatus(body.payment_status, 'UNPAID'),
         customer_id: body.customer_id || null,
         seller_id: body.seller_id || null,
         created_by: userId,
@@ -183,10 +296,11 @@ const BillLifecycleService = {
       );
 
       if (idempotencyKey) {
+        const { negative_stock_ack_token: _tok, ...idempotentBody } = body || {};
         await IdempotencyService.record({
           operation: 'CREATE_BILL',
           idempotencyKey,
-          payload: body,
+          payload: idempotentBody,
           billId: bill.id,
           referenceType: 'BILL',
           referenceId: bill.id,
@@ -207,7 +321,7 @@ const BillLifecycleService = {
    * across FIFO receipt batches (recording any excess as UNMATCHED so receipt
    * batches never go negative while aggregate stock reflects the full sale).
    */
-  async approve({ billId, userId = null }) {
+  async approve({ billId, userId = null, negativeStockAckToken = null }) {
     return sequelize.transaction(async (transaction) => {
       const bill = await Bill.findByPk(billId, { transaction, lock: transaction.LOCK.UPDATE });
       if (!bill) throw new LifecycleError('Bill not found', 404, 'BILL_NOT_FOUND');
@@ -238,6 +352,64 @@ const BillLifecycleService = {
       const productIds = [...new Set(allocations.map((allocation) => Number(allocation.fk_id)))];
       const lockedProducts = await lockProducts(productIds, transaction);
       const productById = new Map(lockedProducts.map((p) => [p.id, p]));
+
+      // Recheck live stock under lock, excluding this bill's own ACTIVE allocation so we never double-count
+      const balances = await InventoryCoreService.getBalances(
+        productIds.map((id) => ({ item_type: INVENTORY_TYPE, fk_id: id })),
+        transaction,
+      );
+      const billReqByProd = new Map();
+      for (const item of items) {
+        billReqByProd.set(item.product_id, addQty(billReqByProd.get(item.product_id) || 0, item.quantity));
+      }
+      const liveShortages = [];
+      for (const [productId, reqQty] of billReqByProd.entries()) {
+        const bal = balances.get(`${INVENTORY_TYPE}:${productId}`) || { owned: 0, reserved: 0, available: 0 };
+        const otherReserved = Math.max(0, subQty(bal.reserved, reqQty));
+        const availableForThisBill = subQty(bal.owned, otherReserved);
+        const resultingOwned = subQty(bal.owned, reqQty);
+        const resultingAvailable = subQty(availableForThisBill, reqQty);
+        if (resultingOwned < 0 || resultingAvailable < 0) {
+          const prod = productById.get(productId);
+          liveShortages.push({
+            product_id: productId,
+            sku: prod?.sku,
+            variant_id: prod?.variant_id,
+            product_name: prod?.name,
+            owned_qty: bal.owned,
+            other_reserved_qty: otherReserved,
+            available_qty: availableForThisBill,
+            requested_qty: reqQty,
+            resulting_owned_qty: resultingOwned,
+            resulting_qty: Math.min(resultingOwned, resultingAvailable),
+          });
+        }
+      }
+
+      if (liveShortages.length > 0) {
+        const ackParams = {
+          actorId: userId,
+          operation: 'APPROVE_NEGATIVE_BILL',
+          targetId: bill.id,
+          items: [...billReqByProd.entries()].map(([id, qty]) => ({ item_type: INVENTORY_TYPE, fk_id: id, qty })),
+          shortages: liveShortages,
+        };
+        const check = verifyNegativeStockAckToken(negativeStockAckToken, ackParams);
+        if (!check.valid) {
+          const fresh = createNegativeStockAckToken(ackParams);
+          throw new LifecycleError(
+            'NEGATIVE SALE NOTICE: Approving this bill will result in negative stock. Confirmation is required.',
+            409,
+            'NEGATIVE_STOCK_CONFIRMATION_REQUIRED',
+            {
+              reason: check.reason,
+              shortages: liveShortages,
+              negative_stock_ack_token: fresh.token,
+              negative_stock_ack_expires_at: fresh.expiresAt,
+            },
+          );
+        }
+      }
 
       const movements = await Stock.bulkCreate(
         items.map((item) => {
@@ -279,7 +451,13 @@ const BillLifecycleService = {
         { status: 'CONSUMED', consumed_at: new Date(), updated_by: userId },
         { where: { id: allocations.map((allocation) => allocation.id) }, transaction },
       );
-      await bill.update({ status: 'COMPLETED', updated_by: userId }, { transaction });
+      await bill.update(
+        {
+          status: 'COMPLETED',
+          updated_by: userId,
+        },
+        { transaction },
+      );
       await refreshCurrentValueBulk(movements, { transaction });
 
       return { bill, movements };
@@ -335,7 +513,63 @@ const BillLifecycleService = {
       const oldProductIds = activeAllocations.map((allocation) => Number(allocation.fk_id));
       const newRequirements = requirementsFromLines(desiredLines);
       const allProductIds = [...new Set([...oldProductIds, ...newRequirements.keys()])];
-      await lockProducts(allProductIds, transaction);
+      const lockedProducts = await lockProducts(allProductIds, transaction);
+      const productById = new Map(lockedProducts.map((p) => [Number(p.id), p]));
+
+      // Check live availability excluding this bill's own existing ACTIVE allocations
+      const oldBillReqByProd = new Map();
+      for (const allocation of activeAllocations) {
+        const pid = Number(allocation.fk_id);
+        oldBillReqByProd.set(pid, addQty(oldBillReqByProd.get(pid) || 0, allocation.quantity));
+      }
+      const balances = await InventoryCoreService.getBalances(
+        [...newRequirements.keys()].map((id) => ({ item_type: INVENTORY_TYPE, fk_id: id })),
+        transaction,
+      );
+      const shortages = [];
+      for (const [productId, reqQty] of newRequirements.entries()) {
+        const bal = balances.get(`${INVENTORY_TYPE}:${productId}`) || { owned: 0, reserved: 0, available: 0 };
+        const otherReserved = Math.max(0, subQty(bal.reserved, oldBillReqByProd.get(productId) || 0));
+        const availableForThisBill = subQty(bal.owned, otherReserved);
+        const resulting = subQty(availableForThisBill, reqQty);
+        if (resulting < 0) {
+          const prod = productById.get(Number(productId));
+          const lineMeta = desiredLines.find((l) => Number(l.product_id) === Number(productId));
+          shortages.push({
+            product_id: productId,
+            sku: prod?.sku || lineMeta?.sku,
+            variant_id: prod?.variant_id || lineMeta?.variant_id,
+            product_name: prod?.name || lineMeta?.product_name,
+            available_qty: availableForThisBill,
+            requested_qty: reqQty,
+            resulting_qty: resulting,
+          });
+        }
+      }
+      if (shortages.length > 0) {
+        const ackParams = {
+          actorId: userId,
+          operation: 'EDIT_PENDING_BILL',
+          targetId: bill.id,
+          items: [...newRequirements.entries()].map(([id, qty]) => ({ item_type: INVENTORY_TYPE, fk_id: id, qty })),
+          shortages,
+        };
+        const check = verifyNegativeStockAckToken(body.negative_stock_ack_token, ackParams);
+        if (!check.valid) {
+          const fresh = createNegativeStockAckToken(ackParams);
+          throw new LifecycleError(
+            'NEGATIVE SALE NOTICE: Editing this bill will result in negative stock. Confirmation is required.',
+            409,
+            'NEGATIVE_STOCK_CONFIRMATION_REQUIRED',
+            {
+              reason: check.reason,
+              shortages,
+              negative_stock_ack_token: fresh.token,
+              negative_stock_ack_expires_at: fresh.expiresAt,
+            },
+          );
+        }
+      }
 
       const changingLineIds = rawUpdates.map((raw) => Number(raw.id));
       const allocationsToRelease = activeAllocations.filter(
@@ -376,7 +610,26 @@ const BillLifecycleService = {
       if (allocationRows.length) await BillAllocation.bulkCreate(allocationRows, { transaction });
 
       const totals = billTotals(desiredLines, body.discount_percent ?? bill.discount_percent);
-      await bill.update({ ...totals, updated_by: userId }, { transaction });
+      const nextPaymentStatus = body.payment_status !== undefined
+        ? normalizePaymentStatus(body.payment_status, bill.payment_status || 'UNPAID')
+        : bill.payment_status;
+      await bill.update({ ...totals, payment_status: nextPaymentStatus, updated_by: userId }, { transaction });
+      return Bill.findByPk(bill.id, { include: [{ model: ItemSale, as: 'items' }], transaction });
+    });
+  },
+
+  async updatePaymentStatus({ billId, paymentStatus, userId = null }) {
+    const nextPaymentStatus = normalizePaymentStatus(paymentStatus, '');
+    if (!nextPaymentStatus) {
+      throw new LifecycleError('payment_status is required', 400, 'INVALID_PAYMENT_STATUS');
+    }
+    return sequelize.transaction(async (transaction) => {
+      const bill = await Bill.findByPk(billId, { transaction, lock: transaction.LOCK.UPDATE });
+      if (!bill) throw new LifecycleError('Bill not found', 404, 'BILL_NOT_FOUND');
+      if (['REJECTED', 'CANCELLED'].includes(String(bill.status || '').toUpperCase())) {
+        throw new LifecycleError(`Cannot update payment status of a ${bill.status} bill`, 409, 'BILL_TERMINAL_STATUS');
+      }
+      await bill.update({ payment_status: nextPaymentStatus, updated_by: userId }, { transaction });
       return Bill.findByPk(bill.id, { include: [{ model: ItemSale, as: 'items' }], transaction });
     });
   },
@@ -396,7 +649,14 @@ const BillLifecycleService = {
           { where: { id: allocations.map((allocation) => allocation.id) }, transaction },
         );
       }
-      await bill.update({ status: targetStatus, updated_by: userId }, { transaction });
+      await bill.update(
+        {
+          status: targetStatus,
+          updated_by: userId,
+          ...(targetStatus === 'REJECTED' ? { rejected_by: userId, rejected_at: new Date() } : {}),
+        },
+        { transaction },
+      );
       return bill;
     });
   },

@@ -27,6 +27,7 @@ const UserRepo = {
         role: role || 'user',
         ...(extra.nic !== undefined ? { nic: extra.nic } : {}),
         ...(extra.status !== undefined ? { status: extra.status } : {}),
+        ...(extra.supervisor_code !== undefined ? { supervisor_code: extra.supervisor_code } : {}),
       });
       return !!result; // Returning boolean indicating success or failure
     } catch (error) {
@@ -40,8 +41,8 @@ const UserRepo = {
         where: {
           id: userId,
         },
-        // SECURITY: never return the password hash on a read path.
-        attributes: { exclude: ['password'] },
+        // SECURITY: never return password hash or supervisor_code on a read path.
+        attributes: { exclude: ['password', 'supervisor_code'] },
       });
       return result;
     } catch (error) {
@@ -69,10 +70,10 @@ const UserRepo = {
         order,
         limit,
         offset,
-        // SECURITY: never return the password hash on a read path. Login is
+        // SECURITY: never return password hash or supervisor_code on a read path. Login is
         // unaffected — it uses getUserByEmail, which must keep the column for
         // bcrypt.compare().
-        attributes: { exclude: ['password'] }
+        attributes: { exclude: ['password', 'supervisor_code'] }
       });
       return {
         success: true,
@@ -105,8 +106,12 @@ const UserRepo = {
       await user.update(safeUpdate);
       const plain = user.get({ plain: true });
       delete plain.password;
+      delete plain.supervisor_code;
       return { success: true, data: plain, message: 'User updated successfully' };
     } catch (error) {
+      if (error?.name === 'SequelizeUniqueConstraintError') {
+        return { success: false, message: 'Supervisor code is already assigned to another user' };
+      }
       return { success: false, message: error.message };
     }
   },
@@ -118,6 +123,7 @@ const UserRepo = {
       await user.update({ status });
       const plain = user.get({ plain: true });
       delete plain.password;
+      delete plain.supervisor_code;
       return { success: true, data: plain, message: 'User status updated successfully' };
     } catch (error) {
       return { success: false, message: error.message };

@@ -33,7 +33,7 @@ export const StockCurrentValue = sequelize.define(
       allowNull: true 
     },
     current_quantity: { 
-      type: DataTypes.DECIMAL(18, 2), 
+      type: DataTypes.DECIMAL(18, 4), 
       allowNull: false, 
       defaultValue: 0 
     },
@@ -46,7 +46,7 @@ export const StockCurrentValue = sequelize.define(
       allowNull: true 
     },
     last_cost: { 
-      type: DataTypes.DECIMAL(12, 2), 
+      type: DataTypes.DECIMAL(18, 4), 
       allowNull: true 
     }
   },

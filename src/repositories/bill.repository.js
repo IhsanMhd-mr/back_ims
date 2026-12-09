@@ -1,6 +1,69 @@
 import { Bill } from '../models/bill.model.js';
 import { ItemSale } from '../models/item-sale.model.js';
+import { Product } from '../models/product.model.js';
 import sequelize from '../config/db.js';
+
+async function attachMemoUnitsToBills(billsOrBill) {
+  const list = Array.isArray(billsOrBill) ? billsOrBill : [billsOrBill];
+  const productIds = new Set();
+  const billIds = [];
+  for (const b of list) {
+    if (b?.id) billIds.push(Number(b.id));
+    for (const it of b?.items || []) {
+      const pid = Number(it.product_id);
+      if (Number.isInteger(pid) && pid > 0) productIds.add(pid);
+    }
+  }
+  if (!productIds.size && !billIds.length) return billsOrBill;
+
+  const products = productIds.size
+    ? await Product.findAll({
+        where: { id: [...productIds] },
+        attributes: ['id', 'memo_unit', 'variant_no'],
+        paranoid: false,
+        raw: true,
+      })
+    : [];
+  const byId = new Map(products.map((p) => [Number(p.id), p]));
+
+  // Derive negative-sale status from ledger UNMATCHED batch allocations (never stored on bills).
+  const negativeBillIds = new Set();
+  if (billIds.length) {
+    const [negRows] = await sequelize.query(
+      `SELECT DISTINCT s.bill_id
+       FROM stock_batch_allocations a
+       JOIN stock_records s ON s.id = a.outbound_stock_record_id
+       WHERE s.bill_id IN (:billIds)
+         AND a.allocation_type = 'UNMATCHED'
+         AND a.status = 'ACTIVE'
+         AND s.status = 'ACTIVE'
+         AND s."deletedAt" IS NULL`,
+      { replacements: { billIds } },
+    );
+    for (const r of negRows) negativeBillIds.add(Number(r.bill_id));
+  }
+
+  const mapBill = (b) => {
+    if (!b) return b;
+    const plain = b.toJSON ? b.toJSON() : { ...b };
+    const derivedNegative = negativeBillIds.has(Number(plain.id));
+    plain.is_negative_sale = derivedNegative;
+    plain.has_negative_sale = derivedNegative;
+    if (Array.isArray(plain.items)) {
+      plain.items = plain.items.map((it) => {
+        const prod = byId.get(Number(it.product_id));
+        return {
+          ...it,
+          memo_unit: it.memo_unit ?? prod?.memo_unit ?? null,
+          variant_no: it.variant_no ?? prod?.variant_no ?? 0,
+        };
+      });
+    }
+    return plain;
+  };
+
+  return Array.isArray(billsOrBill) ? list.map(mapBill) : mapBill(billsOrBill);
+}
 
 const BillRepo = {
   createBill: async (data) => {
@@ -46,7 +109,8 @@ const BillRepo = {
         subQuery: false,
         distinct: true
       });
-      return { success: true, data, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
+      const enriched = await attachMemoUnitsToBills(data);
+      return { success: true, data: enriched, meta: { total, page, limit, pages: Math.ceil(total / limit) } };
     } catch (err) {
       return { success: false, message: err.message };
     }
@@ -56,7 +120,7 @@ const BillRepo = {
     try {
       const rec = await Bill.findByPk(id, { include: [{ model: ItemSale, as: 'items' }] });
       if (!rec) return { success: false, message: 'Bill not found' };
-      return { success: true, data: rec };
+      return { success: true, data: await attachMemoUnitsToBills(rec) };
     } catch (err) {
       return { success: false, message: err.message };
     }
@@ -66,7 +130,7 @@ const BillRepo = {
     try {
       const rec = await Bill.findOne({ where: { bill_number: billNumber }, include: [{ model: ItemSale, as: 'items' }] });
       if (!rec) return { success: false, message: 'Bill not found' };
-      return { success: true, data: rec };
+      return { success: true, data: await attachMemoUnitsToBills(rec) };
     } catch (err) {
       return { success: false, message: err.message };
     }

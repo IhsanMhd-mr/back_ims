@@ -1,6 +1,7 @@
 import sequelize from '../../config/db.js';
 import saleRouter from '../../routes/sale.router.js';
 import billRouter from '../../routes/bill.router.js';
+import salesRefundRouter from '../../routes/sales-refund.router.js';
 import { Bill } from '../../models/bill.model.js';
 import { ItemSale } from '../../models/item-sale.model.js';
 import { BillAllocation } from '../../models/bill-allocation.model.js';
@@ -61,6 +62,7 @@ export const salesBillingModule = {
   registerRoutes(app) {
     app.use('/sales', saleRouter);
     app.use('/bills', billRouter);
+    app.use('/sales-refunds', salesRefundRouter);
   },
 };
 
